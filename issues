@@ -32,15 +32,3 @@ The known bugs are listed in the module docstring (sphinx_from_parameters
    match the papers. teff_to_radius + place_at_distance reproduces Mann+15 M_K
    to 0.05 mag at 3200 K (see the Stellar Parameters tutorial).
 
---- Code review, 2026-12-02 ----------------------------------------------
-
-
-Packaging and data
-   - src/ispy.egg-info is stale. SOURCES.txt still lists flare.py and omits the newer
-     modules. Delete it; pip regenerates it.
-   - The tutorials say "Requires pip install -e ispy" and then do
-     sys.path.insert(0, "ispy/src"). Pick one; pip install is more robust.
-   - stellar_relations: the spectral-type table cites "a Mamajek table" without giving a
-     version or date.
-
-
