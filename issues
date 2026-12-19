@@ -1,0 +1,46 @@
+There is no option for a custom extinction law.
+
+I previously had a 0.8 hardcoded into the TESS filter profile, and I don't know why.
+   Perhaps it was correcting for the profile being for the instrument response instead
+   of throughout.  It doesn't make a difference in the usage currently in the ispy 
+   tutorials, but it would if I were to use pysnphot to calculate counts or flux. 
+
+Currently, simulate_flare_lightcurve samples the input lightcurve by np.interp at the
+   output times. A TESS lightcurve is therefore point-sampled,
+   not integrated, at Roman cadence. It also always starts the grid at the
+   first input sample, so the phase of the Roman sampling relative to the flare
+   peak is fixed rather than random. This is appropriate for the expected usage, which
+   is sampling a TESS 2 minute cadence lightcurve (2 min exposure is close enough to 55 sec, 
+   and there is no information available on shorter timescales). However, it is not appropriate
+   if the input lightcurve has shorter exposure times, say, TESS 20 s cadence data.
+
+Stellar relations is still under construction. See below.
+
+--- stellar_relations.py --------------------------------------------------
+
+The known bugs are listed in the module docstring (sphinx_from_parameters
+   overwrites mass=0.24; mann_mk_to_mass is fed a mass and its result treated
+   as M_K; its rounded Teff may be off the packaged SPHINX grid). Also:
+   - the comment above mk_to_teff says "inverse: mK from mass", but it solves
+     for Teff from M_K;
+   - mk_to_teff uses fsolve with no check that it converged;
+   - mk_to_radius has a leftover "#10.0 ** (coeff)" and a zp=0 term that does
+     nothing;
+   - none of the relations warn outside their calibrated range (Mann+15 Teff:
+     ~2700-4100 K; Mann+19 mass: 4 < M_K < 11).
+   The coefficients for Mann+15 Teff-R, Mann+15 M_K-R and Mann+19 M_K-mass
+   match the papers. teff_to_radius + place_at_distance reproduces Mann+15 M_K
+   to 0.05 mag at 3200 K (see the Stellar Parameters tutorial).
+
+--- Code review, 2026-12-02 ----------------------------------------------
+
+
+Packaging and data
+   - src/ispy.egg-info is stale. SOURCES.txt still lists flare.py and omits the newer
+     modules. Delete it; pip regenerates it.
+   - The tutorials say "Requires pip install -e ispy" and then do
+     sys.path.insert(0, "ispy/src"). Pick one; pip install is more robust.
+   - stellar_relations: the spectral-type table cites "a Mamajek table" without giving a
+     version or date.
+
+

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ispy"
+version = "0.1.0"
+description = "Synthetic photometry and flare simulations for M dwarfs in TESS and Roman bandpasses"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy",
+    "scipy",
+    "astropy",
+    "matplotlib",
+    "synphot",
+    "stsynphot",
+]
+readme = "README.md"
+license = { text = "MIT" } 
+authors = [{ name = "Elisabeth R. Newton", email = "elisabeth.r.newton@dartmouth.edu" }]
+
+[project.urls]
+Homepage = "https://github.com/ernewton/ispy"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ispy = ["data/*.dat", "data/*.txt", "data/sphinx/*.txt", "data/tess_flare_database/*.npz"]
