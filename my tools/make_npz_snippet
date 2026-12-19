@@ -1,0 +1,21 @@
+from lightkurve import search_lightcurve as slc
+from lightkurve import read
+import numpy as np
+
+def findLC(id, tPeak,dur):
+    # Id Format is ‘TIC _____’
+    # tPeak and dur in days
+    searchResults = slc(id,author = ‘SPOC’,exptime = 120)
+    for searchResult in searchResults:
+        result = searchResult.download()
+        times = result.time.value
+        if times[-1] > tPeak and times[0] < tPeak:
+            lc = result.remove_nans().flatten().truncate(tPeak - 2 * dur, tPeak + 2 * dur)
+
+    time = list(lc.time.value)
+    flux = list(lc.flux.value)
+    flux_err = list(lc.flux_err.value)
+
+    name = “myFile.npz”
+
+    np.savez(name, times = time, fluxes = flux, flux_errs = flux_err)

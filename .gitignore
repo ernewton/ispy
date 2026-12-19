@@ -1,7 +1,7 @@
 
 flare_check/
 .DS_Store
-my tools/
+my tools/simsample
 src/ispy/data/tess_flare_database/lc??.npz
 src/ispy/data/tess_flare_database/lc???.npz
 src/ispy/data/tess_flare_database/lc????.npz
