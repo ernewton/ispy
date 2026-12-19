@@ -2,6 +2,17 @@
 
 This project was developed to assist in preparations for exoplanet detection via microlensing using the Roman Galactic Bulge Time Domain Survey. ispy uses stellar flares from TESS (or simulated flares) to predict what flares will look like in the RGBTDS.
 
+## Roman flare seasons
+
+See the [example notebook](tutorials/ispy%20Flare%20Seasons.ipynb) and [AWS run guide](FLARE_SEASONS.md) for the optional M, K and G dwarf injection generator. Start with a storage preview from the repository root.
+
+```bash
+python -m pip install -e '.[seasons]'
+roman-flares simulate --n-flares 5 --dry-run
+```
+
+Choose a fixed number of qualifying flares or a fraction of the survey. The generator writes light curves only for hosts that meet the four-visit screen. It keeps binned counts for every draw and shares TESS donor classifications through the [classifications branch](https://github.com/ernewton/ispy/tree/classifications).
+
 ## Getting started
 
 Eventually, you should pip install. For now or for development version, please clone this repo.

@@ -1,0 +1,190 @@
+"""RGES-PIT export contracts. Only truth/ contains simulation parameters."""
+
+import json
+import shutil
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+from astropy.io import fits
+
+LIGHT = pa.schema(
+    [
+        ("name", pa.large_string()),
+        ("JD", pa.float64()),
+        ("mag", pa.float64()),
+        ("mag_error", pa.float64()),
+        ("filter", pa.large_string()),
+    ]
+)
+META = pa.schema([(k, pa.large_string()) for k in ("name", "filename", "vartype")])
+STARS = pa.schema(
+    [
+        (
+            k,
+            pa.string()
+            if k in ("name", "kind")
+            else pa.bool_()
+            if k == "extrapolated"
+            else pa.float64(),
+        )
+        for k in (
+            "name",
+            "kind",
+            "F146",
+            "temperature",
+            "radius",
+            "ebv",
+            "distance_pc",
+            "L_TESS",
+            "color_factor",
+            "sigma",
+            "extrapolated",
+        )
+    ]
+)
+EVENTS = pa.schema(
+    [
+        ("name", pa.string()),
+        ("flare_id", pa.string()),
+        ("vetting_version", pa.int32()),
+        ("peak_jd", pa.float64()),
+        ("log_energy", pa.float64()),
+        ("donor_log_energy", pa.float64()),
+        ("wider_match", pa.bool_()),
+        ("duration_s", pa.float64()),
+        ("longest_run", pa.int32()),
+        ("noiseless_run", pa.int32()),
+        ("qualifies", pa.bool_()),
+        ("overlap", pa.bool_()),
+    ]
+)
+
+
+def save_json(path, value):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, indent=2, sort_keys=True, allow_nan=False))
+    tmp.replace(path)
+
+
+def size(root):
+    return sum(
+        p.stat().st_size for p in root.rglob("*") if p.is_file() and not p.is_symlink()
+    )
+
+
+def budget(out, cache, limit, extra=0):
+    roots = set([out.resolve(), cache.resolve()])
+    usage = sum(size(p) for p in roots if not any(q in p.parents for q in roots))
+    if (
+        usage + extra > 0.8 * limit
+        or min(shutil.disk_usage(x).free for x in roots) < extra
+    ):
+        raise RuntimeError(
+            f"Disk budget reached ({usage} used, {extra} projected). "
+            "Free space or increase --max-disk-gb, then --resume."
+        )
+    return usage
+
+
+def write_fits(path, jd, excess, sigma):
+    sentinel = np.full(len(jd), -999.0)
+    err = np.full(len(jd), sigma)
+    arrays = (jd, sentinel, sentinel, 1 + excess, err, excess, err)
+    keys = ("datetime", "x", "y", "bsf", "bsf_err", "dia_flux", "dia_flux_err")
+    table = fits.BinTableHDU.from_columns(
+        [fits.Column(name=k, format="D", array=a) for k, a in zip(keys, arrays)]
+    )
+    for key in ("GAIN", "ECOLOR", "BASECOL", "EDIFFCOL"):
+        table.header[key] = (-999.0, "Unavailable in normalized synthetic photometry")
+    table.header["FILTER"] = "F146"
+    table.header["FLUXUNIT"] = (
+        "RELATIVE",
+        "bsf = F/F0, dia_flux = (F-F0)/F0. Not ADU.",
+    )
+    table.header["TIMESYS"] = "UTC"
+    tmp = path.with_suffix(".partial")
+    fits.HDUList([fits.PrimaryHDU(), table]).writeto(tmp, overwrite=True)
+    tmp.replace(path)
+
+
+def photometry(name, time, filters, excess, star):
+    flux = 1 + excess
+    m = np.full(len(time), np.nan)
+    err = m.copy()
+    ok = np.flatnonzero(filters == "F146")[flux > 0]
+    m[ok] = star["F146"] - 2.5 * np.log10(flux[flux > 0])
+    err[ok] = (2.5 / np.log(10)) * star["sigma"] / flux[flux > 0]
+    return pa.Table.from_arrays(
+        [[name] * len(time), time, m, err, filters.tolist()], schema=LIGHT
+    )
+
+
+def export(out, state, time, filters, fmt):
+    truth = out / "truth"
+    truth.mkdir(exist_ok=True)
+    n = state["retained"]
+    meta, stars, events = [], [], []
+    if fmt != "parquet":
+        (out / "fits").mkdir(exist_ok=True)
+    writer = None
+    if fmt != "fits":
+        writer = pq.ParquetWriter(out / "fl.partial", LIGHT, compression="zstd")
+    try:
+        for i in range(n):
+            name = f"FL_{i + 1:09d}"
+            with np.load(out / "staging" / (name + ".npz")) as f:
+                excess = f["excess"]
+                star, ev = json.loads(f["info"].item())
+            filename = f"fits/{name}.fits"
+            if fmt != "parquet":
+                write_fits(
+                    out / filename, time[filters == "F146"], excess, star["sigma"]
+                )
+            if writer:
+                writer.write_table(photometry(name, time, filters, excess, star))
+                meta.append(
+                    dict(
+                        name=name,
+                        filename=filename if fmt == "both" else "fl.parquet",
+                        vartype="fl",
+                    )
+                )
+            stars.append(dict(name=name, **star))
+            events.extend(dict(name=name, **e) for e in ev)
+    finally:
+        if writer:
+            writer.close()
+    if writer:
+        (out / "fl.partial").replace(out / "fl.parquet")
+        pq.write_table(pa.Table.from_pylist(meta, schema=META), out / "meta.parquet")
+    pq.write_table(pa.Table.from_pylist(stars, schema=STARS), truth / "stars.parquet")
+    pq.write_table(
+        pa.Table.from_pylist(events, schema=EVENTS), truth / "events.parquet"
+    )
+    bins = []
+    for key, count in state["selection"].items():
+        k, m, e, d, result = key.split("/")
+        bins.append(
+            dict(
+                kind=k,
+                mag_lower=float(m),
+                log_energy_lower=float(e),
+                duration_bin=d,
+                result=result,
+                count=count,
+            )
+        )
+    schema = pa.schema(
+        [
+            ("kind", pa.string()),
+            ("mag_lower", pa.float64()),
+            ("log_energy_lower", pa.float64()),
+            ("duration_bin", pa.string()),
+            ("result", pa.string()),
+            ("count", pa.int64()),
+        ]
+    )
+    pq.write_table(
+        pa.Table.from_pylist(bins, schema=schema), truth / "selection.parquet"
+    )

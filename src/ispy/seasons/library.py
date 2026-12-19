@@ -1,0 +1,166 @@
+"""Seeded same-class template selection and bounded archive cache."""
+
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+
+from .model import KINDS
+from .vetting import inspect
+
+
+def evict(folder, limit):
+    files = sorted(
+        (p for p in folder.rglob("*") if p.is_file() and not p.is_symlink()),
+        key=lambda p: p.stat().st_mtime,
+    )
+    size = sum(p.stat().st_size for p in files)
+    for p in files:
+        if size <= limit:
+            return
+        size -= p.stat().st_size
+        p.unlink()
+
+
+class Library:
+    def __init__(
+        self, folder, rows, catalog, seed, workers=2, pool=16, limit=2_000_000_000
+    ):
+        self.catalog, self.rows, self.seed = catalog, rows, seed
+        self.pool, self.limit = pool, limit
+        self.raw = folder / "spoc"
+        self.snips = folder / "snippets"
+        for p in [self.raw, self.snips]:
+            p.mkdir(exist_ok=True, parents=True)
+        self.workers = workers
+        self.executor = ThreadPoolExecutor(max_workers=workers)
+        self.loaded = {}
+        self.pools = {}
+        self.versions = {}
+        self.head = catalog.head
+
+    def fetch(self, row):
+        key = f"lin24-{int(row[0])}"
+        known = self.catalog.lookup(key)
+        if known and known["classification"] != "clean":
+            return None
+        version = int(known["vetting_version"]) if known else 1
+        self.versions[key] = version
+        path = self.snips / f"{key}-v{version}.npz"
+        if known and path.exists():
+            with np.load(path) as f:
+                return f["seconds"], f["excess"]
+        for trial in range(3):
+            try:
+                rec, snippet = inspect(row, self.raw, known)
+                break
+            except (ValueError, RuntimeError, OSError):
+                if trial == 2:
+                    raise
+                time.sleep(2**trial)
+        if not known:
+            self.catalog.add(rec)
+        if rec["classification"] != "clean":
+            return None
+        tmp = path.with_suffix(".partial.npz")
+        np.savez_compressed(tmp, seconds=snippet[0], excess=snippet[1])
+        tmp.replace(path)
+        return snippet
+
+    def candidates(self, k, e):
+        # A reproducible random reservoir in each 0.1 dex stratum. The exact
+        # energy test below still applies at the edges of a stratum.
+        rows = self.rows[k]
+        for distance in [0.1, np.log10(2.0)]:
+            groups = []
+            for b in range(
+                int(np.floor((e - distance) * 10)),
+                int(np.floor((e + distance) * 10)) + 1,
+            ):
+                key = k, b
+                if key not in self.pools:
+                    lo, hi = np.searchsorted(rows[:, 4], [b / 10, (b + 1) / 10])
+                    rng = np.random.default_rng([self.seed, b, KINDS.index(k)])
+                    self.pools[key] = rng.choice(
+                        np.arange(lo, hi), min(self.pool, hi - lo), replace=False
+                    )
+                groups.extend(self.pools[key])
+            yield [i for i in groups if abs(rows[i, 4] - e) <= distance + 1e-10]
+
+    def choose(self, k, e, rng):
+        rows = self.rows[k]
+        if self.head != self.catalog.head:
+            self.loaded.clear()
+            self.head = self.catalog.head
+        seen = set()
+        for group in self.candidates(k, e):
+            for i in rng.permutation(group):
+                if i in seen:
+                    continue
+                seen.add(i)
+                j = (k, int(i))
+                if j not in self.loaded:
+                    # Prefetch a small group. Each worker writes only its own snippet.
+                    todo = [int(i)]
+                    used = {rows[i, 1]}
+                    for v in group:
+                        if len(todo) >= self.workers:
+                            break
+                        if rows[v, 1] not in used and (k, int(v)) not in self.loaded:
+                            todo.append(int(v))
+                            used.add(rows[v, 1])
+                    for v, snip in zip(
+                        todo, self.executor.map(self.fetch, [rows[u] for u in todo])
+                    ):
+                        self.loaded[k, v] = snip
+                    evict(self.raw, self.limit)
+                    self.catalog.sync()
+                    if self.head != self.catalog.head:
+                        self.loaded.clear()
+                        self.head = self.catalog.head
+                        self.loaded[j] = self.fetch(rows[i])
+                if self.loaded[j] is not None:
+                    return rows[i], self.loaded[j]
+        return None
+
+    def close(self):
+        self.executor.shutdown()
+        self.catalog.sync(force=True)
+
+
+def revet(cache, key, remote):
+    """Explicitly recheck one release row, keeping the previous revision on file."""
+    from .catalog import Catalog
+    from .reference import checksum
+    import json
+
+    ref = cache / "reference"
+    path = ref / "templates.npz"
+    if (
+        checksum(path)
+        != json.loads((ref / "reference.json").read_text())["sha256"][path.name]
+    ):
+        raise ValueError("Template reference has changed. Rerun setup.")
+    with np.load(path) as tables:
+        for k in KINDS:
+            rows = tables[k]
+            matches = rows[rows[:, 0] == int(key.removeprefix("lin24-"))]
+            if len(matches):
+                break
+        else:
+            raise ValueError("No eligible Lin source with that ID")
+    row = matches[0]
+    if key != f"lin24-{int(row[0])}":
+        raise ValueError("Use the canonical ID lin24-<row>")
+    db = Catalog(cache, remote)
+    if remote and db.sync(force=True) is None:
+        raise RuntimeError(
+            "Cannot establish current public revision. Retry sync first."
+        )
+    raw = cache / "spoc"
+    raw.mkdir(exist_ok=True)
+    record, _ = inspect(row, raw)
+    record["vetting_version"] = str(db.revision(key) + 1)
+    db.add(record)
+    db.sync(force=True)
+    return dict(record=record, pending=db.pending())
