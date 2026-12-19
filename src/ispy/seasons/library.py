@@ -1,12 +1,13 @@
 """Seeded same-class template selection and bounded archive cache."""
 
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
 from .model import KINDS
-from .vetting import inspect
+from .vetting import EpochUnavailable, SkybotError, inspect
 
 
 def evict(folder, limit):
@@ -37,6 +38,8 @@ class Library:
         self.loaded = {}
         self.pools = {}
         self.versions = {}
+        self.unavailable = {}
+        self.last_progress = time.monotonic()
         self.head = catalog.head
 
     def fetch(self, row):
@@ -54,6 +57,9 @@ class Library:
             try:
                 rec, snippet = inspect(row, self.raw, known)
                 break
+            except SkybotError:
+                # The failed epoch was already retried. Do not replay the entire track.
+                raise
             except (ValueError, RuntimeError, OSError):
                 if trial == 2:
                     raise
@@ -93,34 +99,77 @@ class Library:
             self.loaded.clear()
             self.head = self.catalog.head
         seen = set()
+        missing = []
+        prior_gaps = len(self.unavailable)
         for group in self.candidates(k, e):
             for i in rng.permutation(group):
                 if i in seen:
                     continue
                 seen.add(i)
                 j = (k, int(i))
+                if j in self.unavailable:
+                    missing.append(self.unavailable[j])
+                    continue
                 if j not in self.loaded:
+                    # If the service appears down, finish checking already loaded
+                    # candidates without starting another batch of pixel downloads.
+                    if len(self.unavailable) - prior_gaps >= 3:
+                        missing.append(next(iter(self.unavailable.values())))
+                        continue
                     # Prefetch a small group. Each worker writes only its own snippet.
                     todo = [int(i)]
                     used = {rows[i, 1]}
                     for v in group:
                         if len(todo) >= self.workers:
                             break
-                        if rows[v, 1] not in used and (k, int(v)) not in self.loaded:
+                        if (
+                            rows[v, 1] not in used
+                            and (k, int(v)) not in self.loaded
+                            and (k, int(v)) not in self.unavailable
+                        ):
                             todo.append(int(v))
                             used.add(rows[v, 1])
-                    for v, snip in zip(
-                        todo, self.executor.map(self.fetch, [rows[u] for u in todo])
-                    ):
-                        self.loaded[k, v] = snip
+                    futures = {
+                        v: self.executor.submit(self.fetch, rows[v]) for v in todo
+                    }
+                    for v, future in futures.items():
+                        try:
+                            self.loaded[k, v] = future.result()
+                        except EpochUnavailable as exc:
+                            # A gap in the ephemeris is not a classification.
+                            self.unavailable[k, v] = f"lin24-{int(rows[v, 0])} ({exc})"
+                            if len(self.unavailable) == 1:
+                                warnings.warn(
+                                    "SkyBoT epoch unavailable after retries. Trying other same-class donors."
+                                )
+                        except SkybotError:
+                            # An optional prefetch must not abort a valid selection.
+                            if v == i:
+                                raise
+                    if time.monotonic() - self.last_progress >= 60:
+                        print(
+                            f"Checking TESS donors for {k} dwarfs. "
+                            f"{len(self.versions)} examined, {len(self.unavailable)} with SkyBoT gaps in this session.",
+                            flush=True,
+                        )
+                        self.last_progress = time.monotonic()
                     evict(self.raw, self.limit)
                     self.catalog.sync()
                     if self.head != self.catalog.head:
                         self.loaded.clear()
                         self.head = self.catalog.head
-                        self.loaded[j] = self.fetch(rows[i])
+                        # A concurrent classification update may invalidate this choice.
+                        if j not in self.unavailable:
+                            self.loaded[j] = self.fetch(rows[i])
+                if j in self.unavailable:
+                    missing.append(self.unavailable[j])
+                    continue
                 if self.loaded[j] is not None:
                     return rows[i], self.loaded[j]
+        if missing:
+            raise EpochUnavailable(
+                f"Could not verify a suitable {k} donor. {missing[0]}"
+            )
         return None
 
     def close(self):

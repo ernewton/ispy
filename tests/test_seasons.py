@@ -21,7 +21,7 @@ from ispy.seasons.model import (
     select,
 )
 from ispy.seasons.reference import SEQUENCE, checksum
-from ispy.seasons.vetting import motion, skybot
+from ispy.seasons.vetting import EpochUnavailable, SkybotError, motion, skybot
 from ispy.seasons.output import photometry
 
 
@@ -265,6 +265,7 @@ def test_skybot(monkeypatch):
     args = (15.0, -1.0, np.array([2459000.0, 2459000.01]), wcs, np.eye(5, dtype=bool))
     assert skybot(*args) == "example"
     assert fake.call_args.kwargs["params"]["-observer"] == "C57"
+    monkeypatch.setattr("ispy.seasons.vetting.time.sleep", lambda _: None)
     fake.return_value.json.return_value = {"error": "test"}
     with pytest.raises(ValueError, match="SkyBoT"):
         skybot(*args)
@@ -333,3 +334,110 @@ def test_six_empty(fixture_cache, tmp_path):
     assert stats["processed"] == stats["intrinsic"] == 0
     assert len(pq.read_table(out / "truth/selection.parquet")) == 0
     assert len(pq.read_table(out / "fl.parquet")) == 0
+
+
+def test_skybot_retries_only_incomplete_epoch(monkeypatch):
+    from unittest.mock import Mock
+
+    missing = Mock(status_code=200)
+    missing.json.return_value = {
+        "status": 200,
+        "flag": -1,
+        "message": "SkyBoT asteroid conesearch -> Bad request: Epoch 2459065.1974 not spanned by SkyBoT database",
+    }
+    empty = Mock(status_code=204)
+    get = Mock(side_effect=[empty, missing, missing, empty])
+    sleep = Mock()
+    monkeypatch.setattr("ispy.seasons.vetting.requests.get", get)
+    monkeypatch.setattr("ispy.seasons.vetting.time.sleep", sleep)
+    times = np.array([2459065.168, 2459065.1974])
+    assert skybot(121.0, -63.0, times, None, np.eye(4)) == ""
+    assert [c.kwargs["params"]["-ep"] for c in get.call_args_list] == [times[0]] + [
+        times[1]
+    ] * 3
+    assert sleep.call_count == 2
+
+
+def test_skybot_gap_is_not_a_veto_or_clean_label(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    bad = Mock(status_code=200)
+    bad.json.return_value = {
+        "flag": -1,
+        "message": "Epoch 2459516.6157 not spanned by SkyBoT database",
+    }
+    get = Mock(return_value=bad)
+    monkeypatch.setattr("ispy.seasons.vetting.requests.get", get)
+    monkeypatch.setattr("ispy.seasons.vetting.time.sleep", lambda _: None)
+    db = Catalog(tmp_path, None)
+    rows = {"K": np.array([[99, 10, 0, 0, 34.0]])}
+    lib = Library(tmp_path, rows, db, 3)
+
+    def inspect(*_):
+        skybot(56.0, 24.0, np.array([2459516.6157]), None, np.eye(4))
+        pytest.fail("No successful query")
+
+    monkeypatch.setattr("ispy.seasons.library.inspect", inspect)
+    with (
+        pytest.warns(UserWarning, match="SkyBoT epoch"),
+        pytest.raises(EpochUnavailable, match="lin24-99"),
+    ):
+        lib.choose("K", 34.0, np.random.default_rng(3))
+    lib.close()
+    assert get.call_count == 5 and db.lookup("lin24-99") is None and db.pending() == 0
+
+
+@pytest.mark.parametrize("first_missing", [True, False])
+def test_skybot_other_donor(tmp_path, monkeypatch, first_missing):
+    db = Catalog(tmp_path, None)
+    rows = {"M": np.array([[51, 1, 0, 0, 34.0], [52, 2, 0, 0, 34.0]])}
+    lib = Library(tmp_path, rows, db, 3, workers=2)
+    rng = np.random.default_rng(42)
+    group = next(lib.candidates("M", 34.0))
+    first = np.random.default_rng(42).permutation(group)[0]
+    missing = rows["M"][first if first_missing else 1 - first, 0]
+
+    def inspect(row, folder, known):
+        if row[0] == missing:
+            if first_missing:
+                raise EpochUnavailable("test")
+            raise SkybotError("unavailable prefetch")
+        return record(f"lin24-{int(row[0])}"), (
+            np.array([0, 1, 2]),
+            np.array([0, 1, 0]),
+        )
+
+    monkeypatch.setattr("ispy.seasons.library.inspect", inspect)
+    if first_missing:
+        with pytest.warns(UserWarning, match="SkyBoT epoch"):
+            chosen = lib.choose("M", 34.0, rng)
+    else:
+        chosen = lib.choose("M", 34.0, rng)
+    lib.close()
+    assert chosen[0][0] != missing and db.lookup(f"lin24-{int(missing)}") is None
+    assert db.pending() == 1
+
+
+def test_skybot_resume_does_not_count_failures(fixture_cache, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    out = tmp_path / "paused"
+    settings = Settings(n_flares=5)
+    real_fetch = Library.fetch
+    monkeypatch.setattr(
+        Library, "fetch", Mock(side_effect=EpochUnavailable("temporary gap"))
+    )
+    with (
+        pytest.warns(UserWarning, match="SkyBoT epoch"),
+        pytest.raises(EpochUnavailable),
+    ):
+        simulate(settings, out, fixture_cache, remote=None)
+    saved = json.loads((out / "checkpoint.json").read_text())
+    assert saved["processed"] == 0 and not saved["selection"]
+    monkeypatch.setattr(Library, "fetch", real_fetch)
+    result = simulate(settings, out, fixture_cache, resume=True, remote=None)
+    assert result["qualified"] == 5 and result["unsupported"] == 0
+    assert (
+        result["intrinsic"]
+        == result["qualified"] + result["overflow"] + result["undetectable"]
+    )

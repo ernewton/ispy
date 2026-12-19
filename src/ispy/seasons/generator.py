@@ -417,6 +417,7 @@ def simulate(
     export(out, state, time, filters, settings.format)
     report = summary(state)
     report.update(
+        skybot_unavailable_donors=len(library.unavailable),
         final_catalog_commit=catalog.head,
         cache_hits=catalog.hits,
         pending_classifications=catalog.pending(),

@@ -26,6 +26,27 @@ Setup downloads the published Lin tables, the SVO F146 response, CALSPEC Vega, a
 
 A run writes its checkpoint after initialization, every 250 active hosts or ten minutes at host boundaries, and on handled interruptions. For a stopped run repeat the identical command with `--resume`. Increase the resource limits if needed. A changed seed, format, scientific setting or reference set requires a new output directory. Use one writer per cache and output directory. A completed run has a `COMPLETE` marker.
 
+## Running the notebook on the Roman Research Nexus
+
+Use a persistent checkout and the [Nexus kernel tools](https://spacetelescope.github.io/roman_notebooks/markdown/software.html). From a JupyterLab terminal in the repository root, create a new kernel only if you do not already have one.
+
+```bash
+kernel-list
+# For a new environment only
+kernel-create ispy 3.12 "Python (ispy)"
+source kernel-activate ispy
+conda install --yes pip ipython ipykernel
+python -m pip install -e '.[seasons]'
+```
+
+Open the tutorial and select **Python (ispy)** from the notebook kernel menu. After a code update, restart the kernel and rerun the notebook with the same settings, `RUN = True`, cache and output paths. The notebook checks for the saved checkpoint automatically. A zero host count at startup means no complete host has been processed yet. With an empty cache, screening TESS donors can take many minutes before that count advances.
+
+### Recovering from service interruptions
+
+- SkyBoT occasionally returns an HTTP success code with an error about an epoch outside its database. The generator retries that timestamp up to five times using [equivalent TESS observer codes](https://ssp.imcce.fr/webservices/skybot/howto/conesearch/). A persistent coverage error defers the donor for the current session. The generator looks for another vetted donor in the same class under the original energy constraints. No error response is accepted as a clean search or written to the classification cache.
+- After three new coverage gaps in a single donor search, only already loaded candidates are considered. If the issue blocks selection, generation pauses at the last completed host. Resume later. Unresolved service failures do not count as undetectable or unsupported draws. The summary's `skybot_unavailable_donors` reports distinct deferred candidates in the final session, including prefetches.
+- A Git classification sync warning is independent of the simulation. Keep the cache. Verify Git access on the Nexus and retry with `roman-flares sync --cache /path/to/cache`, using the notebook's value of `CACHE`. The two-minute data quality warnings describe points filtered from TESS pixel files. The optional Lightkurve `tpfmodel` package is unused.
+
 ## What to sample
 
 - **Fixed size** — `--n-flares 5` requests five qualifying events. The number of output stars can be smaller. Events on the same star share its noise, and retained stars include all modeled companions. A history that would overshoot the target counts as overflow for its qualifying events. Skipping it can bias the last few draws against high multiplicities.

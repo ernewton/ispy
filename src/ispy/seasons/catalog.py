@@ -215,7 +215,22 @@ class Catalog:
                     self.head = self.git("rev-parse", "HEAD")
                     return self.head
             except (subprocess.SubprocessError, OSError) as exc:
+                operation = "sync"
+                hint = ""
+                if isinstance(exc, subprocess.CalledProcessError):
+                    operation = next(
+                        (
+                            verb
+                            for verb in ("fetch", "checkout", "add", "commit", "push")
+                            if verb in exc.cmd
+                        ),
+                        operation,
+                    )
+                    # Never print Git stderr, which can include credentials or private URLs.
+                    if operation == "push":
+                        hint = " Check Git authentication and repository write access."
                 warnings.warn(
-                    f"Classification sync unavailable ({type(exc).__name__}). "
-                    f"{self.pending()} records retained. Retry roman-flares sync."
+                    f"Classification {operation} failed ({type(exc).__name__}). "
+                    f"{self.pending()} records retained locally.{hint} "
+                    "Simulation can continue. Retry roman-flares sync with the same cache."
                 )

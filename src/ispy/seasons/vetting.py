@@ -1,6 +1,7 @@
 """TESS template extraction and conservative contamination tests."""
 
 import csv
+import time
 from datetime import datetime, timezone
 
 import numpy as np
@@ -17,6 +18,66 @@ from .reference import download
 SKYBOT = "https://ssp.imcce.fr/webservices/skybot/api/conesearch.php"
 
 
+class SkybotError(ValueError):
+    """The service did not provide a reliable result for this epoch."""
+
+
+class EpochUnavailable(SkybotError):
+    """SkyBoT explicitly reported a gap in its epoch coverage."""
+
+
+def _skybot_epoch(params):
+    """Retry one epoch, preserving all other successful queries for the donor."""
+    # The same JD can intermittently return an error under HTTP 200, then a
+    # valid list or 204. All three documented aliases refer to TESS.
+    observers = ("C57", "@tess", "@-95", "C57", "@tess")
+    for attempt, observer in enumerate(observers):
+        delay = 2**attempt
+        try:
+            response = requests.get(
+                SKYBOT, params={**params, "-observer": observer}, timeout=45
+            )
+            if response.status_code == 204:
+                return []
+            response.raise_for_status()
+            objects = response.json()
+            if isinstance(objects, list):
+                return objects
+            if isinstance(objects, dict):
+                message = str(objects.get("message", "Unexpected SkyBoT error object"))
+                if (
+                    objects.get("flag") == -1
+                    and "not spanned by skybot database" in message.lower()
+                ):
+                    raise EpochUnavailable(message)
+                raise SkybotError(message)
+            raise SkybotError("Unexpected JSON response")
+        except (requests.RequestException, ValueError) as exc:
+            detail = str(exc)[:250]
+            stop = attempt == len(observers) - 1
+            if isinstance(exc, requests.HTTPError) and exc.response is not None:
+                status = exc.response.status_code
+                if 400 <= status < 500 and status not in (408, 429):
+                    stop = True
+                retry_after = exc.response.headers.get("Retry-After", "")
+                if retry_after.isdigit():
+                    delay = max(delay, int(retry_after))
+                    if delay > 60:
+                        stop = True
+                        detail += f" (retry after {delay} seconds)"
+            if stop:
+                error = (
+                    EpochUnavailable
+                    if isinstance(exc, EpochUnavailable)
+                    else SkybotError
+                )
+                raise error(
+                    f"SkyBoT failed at JD {params['-ep']:.8f} after {attempt + 1} attempt(s). "
+                    f"{detail}. No classification saved. Retry with the same checkpoint."
+                ) from exc
+            time.sleep(delay)
+
+
 def skybot(ra, dec, utc, wcs, aperture):
     """Hourly or finer tangent-plane tracks, with padding for uncertainty and PSF."""
     y, x = np.nonzero(aperture)
@@ -26,7 +87,6 @@ def skybot(ra, dec, utc, wcs, aperture):
     )
     for epoch in times:
         params = {
-            "-observer": "C57",
             "-ra": ra,
             "-dec": dec,
             "-ep": float(epoch),
@@ -36,13 +96,7 @@ def skybot(ra, dec, utc, wcs, aperture):
             "-output": "basic",
             "-from": "ispy",
         }
-        response = requests.get(SKYBOT, params=params, timeout=45)
-        if response.status_code == 204:
-            continue
-        response.raise_for_status()
-        objects = response.json()
-        if not isinstance(objects, list):
-            raise ValueError("Unexpected SkyBoT response. Do not classify as clean.")
+        objects = _skybot_epoch(params)
         dt = (utc[abs(utc - epoch) <= 1 / 24] - epoch) * 24
         for obj in objects:
             pos = SkyCoord(
