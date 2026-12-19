@@ -29,6 +29,8 @@ class Library:
     ):
         self.catalog, self.rows, self.seed = catalog, rows, seed
         self.pool, self.limit = pool, limit
+        self.wait_seconds = 0.0
+        self.requests = 0
         self.raw = folder / "spoc"
         self.snips = folder / "snippets"
         for p in [self.raw, self.snips]:
@@ -73,6 +75,28 @@ class Library:
         tmp.replace(path)
         return snippet
 
+    def stratum(self, k, b):
+        key = k, b
+        if key not in self.pools:
+            lo, hi = np.searchsorted(self.rows[k][:, 4], [b / 10, (b + 1) / 10])
+            rng = np.random.default_rng([self.seed, b, KINDS.index(k)])
+            self.pools[key] = rng.choice(
+                np.arange(lo, hi), min(self.pool, hi - lo), replace=False
+            )
+        return self.pools[key]
+
+    def pool_rows(self, lo, hi):
+        """Superset of all donors the matching rule can request in [lo,hi)."""
+        margin = np.log10(2.0)
+        for k in KINDS:
+            for b in range(
+                int(np.floor(10 * (lo - margin))), int(np.floor(10 * (hi + margin))) + 1
+            ):
+                for i in self.stratum(k, b):
+                    row = self.rows[k][i]
+                    if lo - margin - 1e-10 <= row[4] <= hi + margin + 1e-10:
+                        yield k, row
+
     def candidates(self, k, e):
         # A reproducible random reservoir in each 0.1 dex stratum. The exact
         # energy test below still applies at the edges of a stratum.
@@ -83,14 +107,7 @@ class Library:
                 int(np.floor((e - distance) * 10)),
                 int(np.floor((e + distance) * 10)) + 1,
             ):
-                key = k, b
-                if key not in self.pools:
-                    lo, hi = np.searchsorted(rows[:, 4], [b / 10, (b + 1) / 10])
-                    rng = np.random.default_rng([self.seed, b, KINDS.index(k)])
-                    self.pools[key] = rng.choice(
-                        np.arange(lo, hi), min(self.pool, hi - lo), replace=False
-                    )
-                groups.extend(self.pools[key])
+                groups.extend(self.stratum(k, b))
             yield [i for i in groups if abs(rows[i, 4] - e) <= distance + 1e-10]
 
     def choose(self, k, e, rng):
@@ -129,6 +146,8 @@ class Library:
                         ):
                             todo.append(int(v))
                             used.add(rows[v, 1])
+                    started = time.monotonic()
+                    self.requests += len(todo)
                     futures = {
                         v: self.executor.submit(self.fetch, rows[v]) for v in todo
                     }
@@ -146,6 +165,7 @@ class Library:
                             # An optional prefetch must not abort a valid selection.
                             if v == i:
                                 raise
+                    self.wait_seconds += time.monotonic() - started
                     if time.monotonic() - self.last_progress >= 60:
                         print(
                             f"Checking TESS donors for {k} dwarfs. "

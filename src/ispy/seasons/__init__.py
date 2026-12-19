@@ -2,5 +2,6 @@
 
 from .generator import Settings, estimate, simulate
 from .reference import prepare
+from .warmup import warmup
 
-__all__ = ["Settings", "estimate", "prepare", "simulate"]
+__all__ = ["Settings", "estimate", "prepare", "simulate", "warmup"]

@@ -12,6 +12,7 @@ from astropy.time import Time
 from scipy.ndimage import gaussian_filter1d, shift
 
 from .catalog import VERSION
+from .cutout import remote_pixels
 from .model import DATA
 from .reference import download
 
@@ -158,7 +159,7 @@ def motion(cube, in_event, target, times, match):
     return "clean", significance, "stationary target"
 
 
-def pixels(cache, tic, peak, sector=None):
+def pixels(cache, tic, peak, sector=None, width=None):
     import lightkurve as lk
 
     # The published SPOC sector index avoids a MAST portal search per template.
@@ -169,6 +170,10 @@ def pixels(cache, tic, peak, sector=None):
         _, _, prefix, suffix = sectors[n - 1]
         name = f"{prefix}{tic:016d}{suffix}"
         path = cache / name
+        if width is not None and not path.exists():
+            cutout = remote_pixels(name, int(tic), n, peak, width)
+            if cutout is not None:
+                return cutout
         url = (
             "https://mast.stsci.edu/api/v0.1/Download/file?uri=mast:TESS/product/"
             + name
@@ -208,9 +213,9 @@ def pixels(cache, tic, peak, sector=None):
 def inspect(row, cache, known=None):
     number, tic, ra, dec, _, start, peak, end, _ = row
     key = f"lin24-{int(number)}"
-    tpf = pixels(cache, int(tic), peak, int(known["sector"]) if known else None)
-    t = tpf.time.btjd
     width = max(2 * (end - start), 0.03)
+    tpf = pixels(cache, int(tic), peak, int(known["sector"]) if known else None, width)
+    t = tpf.time.btjd
     region = np.flatnonzero((abs(t - peak) <= width) & np.isfinite(t))
     times = t[region]
     event = (times >= start - 0.00006) & (times <= end + 0.00006)
@@ -245,19 +250,26 @@ def inspect(row, cache, known=None):
             )
             if known:
                 return known, snippet
-            # Undo the per-cadence barycentric correction before querying a spacecraft observer.
-            corr = tpf.hdu[1].data["TIMECORR"][tpf.quality_mask][region]
-            utc = Time(times + 2457000 - corr, format="jd", scale="tdb").utc.jd
-            if not np.isfinite(utc).all():
-                raise RuntimeError(f"Invalid timing for {key}")
-            match = skybot(ra, dec, utc, tpf.wcs, mask)
             for frame, dx, dy in zip(
                 cube, tpf.pos_corr1[region], tpf.pos_corr2[region]
             ):
                 if np.isfinite(dx + dy):
                     frame[:] = shift(frame, (-dy, -dx), order=1, mode="nearest")
             target = np.array(tpf.wcs.all_world2pix(ra, dec, 0))
-            label, sig, reason = motion(cube, event, target, times, match)
+            # Test the pixels first. A track cannot rescue weak, off-target
+            # or ambiguous signals. Only passing and moving cases need SkyBoT.
+            label, sig, reason = motion(cube, event, target, times, "")
+            if label in ("clean", "unknown_moving_object"):
+                # Undo the per-cadence barycentric correction before querying a spacecraft observer.
+                corr = tpf.hdu[1].data["TIMECORR"][tpf.quality_mask][region]
+                utc = Time(times + 2457000 - corr, format="jd", scale="tdb").utc.jd
+                if not np.isfinite(utc).all():
+                    raise RuntimeError(f"Invalid timing for {key}")
+                match = skybot(ra, dec, utc, tpf.wcs, mask)
+                if match:
+                    label, sig, reason = motion(cube, event, target, times, match)
+            else:
+                reason += " (pixel veto before SkyBoT)"
     record = dict(
         flare_id=key,
         tic_id=int(tic),

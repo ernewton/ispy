@@ -8,6 +8,7 @@ from pathlib import Path
 from .catalog import REMOTE, Catalog
 from .generator import Settings, estimate, simulate
 from .reference import prepare
+from .warmup import warmup
 
 
 def main(args=None):
@@ -27,42 +28,76 @@ def main(args=None):
     run = cmds.add_parser(
         "simulate", help="Generate one or six seasons on a new output path"
     )
-    for cmd in [setup, sync, run, revet]:
+    warm = cmds.add_parser(
+        "warmup",
+        help="Prepare the reusable donor pool without drawing any simulated stars",
+    )
+    warm.add_argument(
+        "--status-only",
+        action="store_true",
+        help="Report local pool coverage without network calls",
+    )
+    warm.add_argument("--limit", type=int, help="Maximum number of new donor attempts")
+    for cmd in [setup, sync, run, revet, warm]:
         cmd.add_argument(
             "--cache",
             type=Path,
             default=Path(os.environ.get("ISPY_CACHE", ".ispy-cache")),
         )
-    for cmd in [sync, run, revet]:
+    for cmd in [sync, run, revet, warm]:
         cmd.add_argument(
             "--catalog-remote", default=os.getenv("ISPY_CATALOG_REMOTE", REMOTE)
         )
-    run.add_argument(
-        "--no-sync",
-        action="store_true",
-        help="Use local index only, no Git network operations",
-    )
+    for cmd in (run, warm):
+        cmd.add_argument(
+            "--no-sync",
+            action="store_true",
+            help="Use local index only, no Git network operations",
+        )
+        cmd.add_argument(
+            "--pool-seed",
+            type=int,
+            help="Fix the donor pool independently of the simulation seed (defaults to --seed)",
+        )
+        cmd.add_argument("--seed", type=int, default=42)
+        cmd.add_argument("--log-min", type=float, default=32.0)
+        cmd.add_argument("--log-max", type=float, default=36.0)
+        cmd.add_argument("--templates-per-bin", type=int, default=16)
+        cmd.add_argument("--max-disk-gb", type=float, default=50.0)
+        cmd.add_argument("--workers", type=int, default=2)
     size = run.add_mutually_exclusive_group(required=True)
     size.add_argument("--n-flares", type=int)
     size.add_argument("--season-fraction", type=float)
     run.add_argument("--format", choices=["parquet", "fits", "both"], default="both")
     run.add_argument("--seasons", type=int, choices=[1, 6], default=1)
-    run.add_argument("--seed", type=int, default=42)
     run.add_argument("--output", type=Path, default=Path("runs/sample"))
-    run.add_argument("--log-min", type=float, default=32.0)
-    run.add_argument("--log-max", type=float, default=36.0)
     run.add_argument("--activity", type=float, default=1.0)
     run.add_argument("--isolated", action="store_true")
-    run.add_argument("--templates-per-bin", type=int, default=16)
-    run.add_argument("--max-disk-gb", type=float, default=50.0)
     run.add_argument("--max-hosts", type=int, default=1_000_000_000)
-    run.add_argument("--workers", type=int, default=2)
-    run.add_argument("--checkpoint", type=int, default=250)
+    run.add_argument("--checkpoint", type=int, default=2500)
     run.add_argument("--resume", action="store_true")
     run.add_argument("--dry-run", action="store_true")
     opt = parser.parse_args(args)
     if opt.command == "setup":
         result = prepare(opt.cache / "reference", opt.flare_temp)
+    elif opt.command == "warmup":
+        s = Settings(
+            n_flares=1,
+            seed=opt.seed,
+            pool_seed=opt.pool_seed,
+            log_min=opt.log_min,
+            log_max=opt.log_max,
+            templates_per_bin=opt.templates_per_bin,
+        )
+        result = warmup(
+            s,
+            opt.cache,
+            workers=opt.workers,
+            max_disk_gb=opt.max_disk_gb,
+            remote=None if opt.no_sync else opt.catalog_remote,
+            limit=opt.limit,
+            status_only=opt.status_only,
+        )
     elif opt.command == "revet":
         from .library import revet
 

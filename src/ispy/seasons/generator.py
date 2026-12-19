@@ -46,6 +46,11 @@ class Settings:
     activity: float = 1.0
     isolated: bool = False
     templates_per_bin: int = 16
+    pool_seed: int = None
+
+    @property
+    def donor_seed(self):
+        return self.seed if self.pool_seed is None else self.pool_seed
 
     def __post_init__(self):
         if any(
@@ -53,6 +58,8 @@ class Settings:
             for value in (self.seasons, self.seed, self.templates_per_bin)
         ) or (self.n_flares is not None and type(self.n_flares) is not int):
             raise ValueError("Counts and seed must be integers")
+        if type(self.donor_seed) is not int or self.donor_seed < 0:
+            raise ValueError("pool_seed must be a nonnegative integer")
         if (self.n_flares is None) == (self.season_fraction is None):
             raise ValueError("Specify exactly one of n_flares or season_fraction")
         if self.n_flares is not None and self.n_flares < 1:
@@ -212,7 +219,10 @@ def history(pop, library, rng, i, j, time, filters):
             noiseless_run=model,
             qualifies=length >= 4,
             overlap=any(
-                np.intersect1d(idx, other).size > 0
+                idx.size > 0
+                and other.size > 0
+                and idx[0] <= other[-1]
+                and other[0] <= idx[-1]
                 for m, other in enumerate(windows)
                 if m != n
             ),
@@ -288,7 +298,7 @@ def simulate(
     max_disk_gb=50.0,
     remote=REMOTE,
     max_hosts=1_000_000_000,
-    checkpoint=250,
+    checkpoint=2500,
 ):
     """Generate a run. Transient archive failures stop at a recoverable host boundary."""
     out, cache = Path(output).resolve(), Path(cache).resolve()
@@ -312,6 +322,8 @@ def simulate(
     check = out / "checkpoint.json"
     if resume:
         state = json.loads(check.read_text())
+        # Older checkpoints used the simulation seed for both random streams.
+        state["config"].setdefault("pool_seed", None)
         if state["config"] != asdict(settings) or state["reference"] != reference:
             raise ValueError("Resume requires identical settings and reference files")
         if (out / "COMPLETE").exists():
@@ -348,27 +360,42 @@ def simulate(
         cache,
         rows,
         catalog,
-        settings.seed,
+        settings.donor_seed,
         workers,
         settings.templates_per_bin,
         limit=int(min(limit * 0.2, 2e9)),
     )
     plan = state["schedule"]
 
-    def save():
+    started = wall.monotonic()
+    initial_passes = state["qualified"]
+    initial_hosts = state["processed"]
+    last_message = None
+
+    def save(force=False):
+        nonlocal last_message
         save_json(check, state)
+        elapsed = wall.monotonic() - started
+        if not force and last_message is not None and elapsed - last_message < 60:
+            return
+        last_message = elapsed
+        passed = state["qualified"] - initial_passes
+        rate = f"{elapsed / passed:.2f} s/pass" if passed else "no new passes yet"
         print(
             f"Hosts with events: {state['processed']:,}, qualifying flares: {state['qualified']:,}, "
-            f"saved hosts: {state['retained']:,}",
+            f"saved hosts: {state['retained']:,}. Session: {rate}, "
+            f"{library.wait_seconds:.1f}s waiting for donors.",
             flush=True,
         )
 
     try:
         save()
         last = wall.monotonic()
-        budget(
-            out, cache, limit, (state["retained"] + 1) * len(time) * 110 + 100_000_000
-        )
+        last_scan = 0
+        tracked = None
+        scanned_requests = -1
+        staged_bytes = 0
+        last_staged_check = 0
         while (
             state["qualified"] < settings.n_flares
             if plan is None
@@ -379,16 +406,39 @@ def simulate(
                 raise RuntimeError(
                     "Active host limit reached. Increase --max-hosts and --resume."
                 )
-            if (n and n % checkpoint == 0) or wall.monotonic() - last >= 600:
+            now = wall.monotonic()
+            periodic = (n and n % checkpoint == 0) or now - last >= 600
+            if periodic:
                 save()
                 catalog.sync()
-                budget(
+                last = now
+            # Avoid repeatedly walking thousands of mostly unchanged files on
+            # a network volume. Account for each new staged file immediately.
+            if (
+                tracked is None
+                or periodic
+                or library.requests - scanned_requests >= 16
+                or staged_bytes - last_staged_check >= 32_000_000
+            ):
+                if (
+                    tracked is None
+                    or scanned_requests != library.requests
+                    or now - last_scan >= 600
+                ):
+                    tracked = None
+                    staged_bytes = 0
+                    last_scan = now
+                    scanned_requests = library.requests
+                last_staged_check = staged_bytes
+                usage = budget(
                     out,
                     cache,
                     limit,
                     (state["retained"] + 1) * len(time) * 110 + 100_000_000,
+                    tracked=None if tracked is None else tracked + staged_bytes,
                 )
-                last = wall.monotonic()
+                if tracked is None:
+                    tracked = usage
             rng = np.random.default_rng([settings.seed, 2, n])
             if plan is None:
                 cell = np.searchsorted(pop.cdf, rng.random(), side="right")
@@ -406,17 +456,30 @@ def simulate(
                 # A star is atomic. Never truncate additional flares on a retained host.
                 path = stage / f"FL_{state['retained'] + 1:09d}.npz"
                 np.savez(path, info=json.dumps((star, events)), excess=curve)
+                staged_bytes += path.stat().st_size
                 state["retained"] += 1
             tally(state, star, reasons, overflow)
             state["stars_sampled"] += represented
             state["processed"] += 1
     finally:
-        save()
+        save(force=True)
         library.close()
+    selection_time = wall.monotonic() - started
     budget(out, cache, limit, state["retained"] * len(time) * 110)
     export(out, state, time, filters, settings.format)
     report = summary(state)
+    session_passes = state["qualified"] - initial_passes
+    elapsed = wall.monotonic() - started
     report.update(
+        session=dict(
+            active_hosts=state["processed"] - initial_hosts,
+            qualified=session_passes,
+            selection_seconds=selection_time,
+            donor_wait_seconds=library.wait_seconds,
+            donor_fetches=library.requests,
+            export_seconds=elapsed - selection_time,
+            seconds_per_qualified=elapsed / session_passes if session_passes else None,
+        ),
         skybot_unavailable_donors=len(library.unavailable),
         final_catalog_commit=catalog.head,
         cache_hits=catalog.hits,

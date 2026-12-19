@@ -24,7 +24,7 @@ roman-flares simulate --n-flares 5 --seasons 1 --seed 42 --format both \
 
 Setup downloads the published Lin tables, the SVO F146 response, CALSPEC Vega, an extinction law and Castelli–Kurucz atmospheres. It builds small lookup tables and records source URLs and SHA-256 digests. It needs about 50 MB. An import warning about a missing default Vega spectrum can occur without a full CDBS installation. The season code loads its own Vega file. Repeat setup in a separate cache to try a different `--flare-temp` in kelvin.
 
-A run writes its checkpoint after initialization, every 250 active hosts or ten minutes at host boundaries, and on handled interruptions. For a stopped run repeat the identical command with `--resume`. Increase the resource limits if needed. A changed seed, format, scientific setting or reference set requires a new output directory. Use one writer per cache and output directory. A completed run has a `COMPLETE` marker.
+A run writes its checkpoint after initialization, every 2,500 active hosts or ten minutes at host boundaries, and on handled interruptions. For a stopped run repeat the identical command with `--resume`. Increase the resource limits if needed. A changed seed, format, scientific setting or reference set requires a new output directory. Use one writer per cache and output directory. A completed run has a `COMPLETE` marker.
 
 ## Running the notebook on the Roman Research Nexus
 
@@ -46,6 +46,43 @@ Open the tutorial and select **Python (ispy)** from the notebook kernel menu. Af
 - SkyBoT occasionally returns an HTTP success code with an error about an epoch outside its database. The generator retries that timestamp up to five times using [equivalent TESS observer codes](https://ssp.imcce.fr/webservices/skybot/howto/conesearch/). A persistent coverage error defers the donor for the current session. The generator looks for another vetted donor in the same class under the original energy constraints. No error response is accepted as a clean search or written to the classification cache.
 - After three new coverage gaps in a single donor search, only already loaded candidates are considered. If the issue blocks selection, generation pauses at the last completed host. Resume later. Unresolved service failures do not count as undetectable or unsupported draws. The summary's `skybot_unavailable_donors` reports distinct deferred candidates in the final session, including prefetches.
 - A Git classification sync warning is independent of the simulation. Keep the cache. Verify Git access on the Nexus and retry with `roman-flares sync --cache /path/to/cache`, using the notebook's value of `CACHE`. The two-minute data quality warnings describe points filtered from TESS pixel files. The optional Lightkurve `tpfmodel` package is unused.
+
+## Preparing donors for repeated or large runs
+
+The first run spends most of its time fetching TESS data and vetting donor shapes. A single vetted donor can be used many times. The default pool with seed 42 and a log-energy range of 32–36 has 2,000 candidate donors including the wider matching margin. A change in the simulated population seed would normally select a new pool too. Set `--pool-seed 42` to reuse the same one across different population draws.
+
+After setup, use the same persistent cache as the notebook. Avoid simultaneous writers. The following commands inspect the current state, benchmark up to 32 new attempts and then fill the remaining pool. The last command can take hours and is optional. For a small sample, running the simulation directly may require fewer donors.
+
+```bash
+roman-flares warmup --status-only
+roman-flares warmup --limit 32 --workers 4 --max-disk-gb 10
+roman-flares warmup --workers 4 --max-disk-gb 10
+```
+
+With the notebook's existing `settings` and `CACHE`, the equivalent Python calls are
+
+```python
+from ispy.seasons import warmup
+
+print(warmup(settings, CACHE, status_only=True))
+trial = warmup(settings, CACHE, limit=32, workers=4, max_disk_gb=10)
+if trial["attempts"]:
+    print("Estimated hours remaining", trial["remaining"] * trial["seconds"] / trial["attempts"] / 3600)
+# Optional full preparation
+# print(warmup(settings, CACHE, workers=4, max_disk_gb=10))
+```
+
+Status reads the local index without network calls. Class totals partition into rejected, ready, need_pixels and unclassified. The ready_long_enough count is the subset of ready donors whose duration could span four F146 exposures at some phase. It is an upper bound before accounting for phase, color visits and S/N. A pool with no such donors cannot produce an alert. A pool with very few eligible shapes can repeatedly inject the same donor, so inspect the event truth table for diversity before scaling up.
+
+Warmup uses the same donor pool, pixel checks and SkyBoT veto as simulation. It honors the same Git sync policy and retains pending classifications locally. Interrupting and rerunning reuses completed work. If the cache is incomplete, the simulator still checks missing donors on demand. Warmup never changes the star, energy or alert rules. Keep the same cache, pool seed, template count per bin and energy interval for production. Avoid changing settings on an existing checkpoint.
+
+For example, a separate timing run after a seed-42 warmup could use
+
+```bash
+roman-flares simulate --pool-seed 42 --seed 43 --n-flares 100 --output "$HOME/ispy-data/timing"
+```
+
+Read `report["session"]` in Python or `session` in `summary.json`. The measured wall time per new qualifying event includes selection, waiting for donors and final export. Donor wait is part of selection. This measurement excludes setup, initial catalog sync and any separate warmup. A resumed session exports earlier retained hosts as well. For an end-to-end cost estimate, add one-time preparation time divided by the total planned number of qualifying events. Use measurements from the target machine. The first few hosts on a cold cache are a poor predictor of throughput once the pool is ready.
 
 ## What to sample
 
@@ -100,9 +137,9 @@ Choose donors from a seeded random pool in each stratum, first within 0.1 dex an
 
 ### Vetting and conversion
 
-A sector index in `sectors.csv` uses filename patterns from the [MAST SPOC download scripts](https://archive.stsci.edu/tess/bulk_downloads/bulk_downloads_ffi-tp-lc-dv.html) for sectors 1–72. The code checks the downloaded TIC and time coverage, falling back to a Lightkurve archive search. It extracts quality-filtered two-minute aperture photometry, fits a local linear baseline on both sides of the event, smooths with a 0.7-cadence Gaussian, clips negative excesses and tapers to zero at the edges.
+A sector index in `sectors.csv` uses filename patterns from the [MAST SPOC download scripts](https://archive.stsci.edu/tess/bulk_downloads/bulk_downloads_ffi-tp-lc-dv.html) for sectors 1–72. The code first reuses any local file. Otherwise it requests FITS headers, a time window and the aperture via HTTP byte ranges from the [public AWS TESS mirror](https://registry.opendata.aws/tess/). It checks the TIC, sector and actual timestamp coverage. If a slice cannot be verified, the code falls back to the full MAST file and then a Lightkurve archive search. It extracts quality-filtered two-minute aperture photometry, fits a local linear baseline on both sides of the event, smooths with a 0.7-cadence Gaussian, clips negative excesses and tapers to zero at the edges.
 
-For an unclassified event, the code removes the TESS barycentric correction and queries [SkyBoT](https://ssp.imcce.fr/webservices/skybot/howto/conesearch/) for observer C57 at intervals of at most an hour. Linear tracks are compared to the pipeline aperture with a 1.5 pixel margin plus position uncertainty. Pointing-corrected difference-image centroids are fit with constant and linear models. The motion score uses the weighted improvement in squared residuals. A score of at least 5 and displacement of at least 0.75 pixels flags motion. An offset over one pixel flags a neighbor. Marginal motion, a nearby predicted track, weak centroids or incomplete coverage can make a result ambiguous. Only clean donors are eligible. These cuts are heuristics. They have no measured contamination or completeness calibration. Network failures trigger retries and a resumable stop instead of a clean label.
+The local pixel test runs first. A weak, ambiguous or off-target signal that would be rejected regardless of the ephemeris needs no SkyBoT lookup. For each possible clean donor and each moving centroid that needs identification, the code removes the TESS barycentric correction and queries [SkyBoT](https://ssp.imcce.fr/webservices/skybot/howto/conesearch/) for observer C57 at intervals of at most an hour. Linear tracks are compared to the pipeline aperture with a 1.5 pixel margin plus position uncertainty. Pointing-corrected difference-image centroids are fit with constant and linear models. The motion score uses the weighted improvement in squared residuals. A score of at least 5 and displacement of at least 0.75 pixels flags motion. An offset over one pixel flags a neighbor. Marginal motion, a nearby predicted track, weak centroids or incomplete coverage can make a result ambiguous. Only clean donors are eligible. These cuts are heuristics. They have no measured contamination or completeness calibration. Network failures trigger retries and a resumable stop instead of a clean label.
 
 Each class samples uniformly from a coarse dwarf temperature and radius sequence in `reference.py`. Use the packaged SPHINX models through 4000 K and solar-metallicity Castelli–Kurucz spectra at log g = 4.5 for warmer hosts. Solve for distance at the drawn F146 with E(B−V) = 0.3 per kpc capped at 6, using the ispy extinction law with R_V = 2.1. Compute the host's unextinguished TESS luminosity with the Lin TESS zero point. Scale the observed template to unit area in seconds, multiply by E_TESS/L_TESS, then convert the flare-to-star contrast using ispy's 9000 K blackbody and the reddened F146 responses. This preserves the sampled TESS equivalent duration before color conversion. The donor's temporal shape and duration remain fixed.
 

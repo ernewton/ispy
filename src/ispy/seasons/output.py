@@ -73,9 +73,13 @@ def size(root):
     )
 
 
-def budget(out, cache, limit, extra=0):
+def budget(out, cache, limit, extra=0, *, tracked=None):
     roots = set([out.resolve(), cache.resolve()])
-    usage = sum(size(p) for p in roots if not any(q in p.parents for q in roots))
+    usage = (
+        tracked
+        if tracked is not None
+        else sum(size(p) for p in roots if not any(q in p.parents for q in roots))
+    )
     if (
         usage + extra > 0.8 * limit
         or min(shutil.disk_usage(x).free for x in roots) < extra

@@ -441,3 +441,141 @@ def test_skybot_resume_does_not_count_failures(fixture_cache, tmp_path, monkeypa
         result["intrinsic"]
         == result["qualified"] + result["overflow"] + result["undetectable"]
     )
+
+
+def test_cutout_uses_only_verified_rows(monkeypatch):
+    from io import BytesIO
+    from ispy.seasons import cutout
+
+    t = 1000.0 + (np.arange(2000) + 0.5) / 720
+    primary = fits.PrimaryHDU()
+    primary.header.update(TICID=42, SECTOR=1)
+    table = fits.BinTableHDU.from_columns(
+        [
+            fits.Column(name="TIME", format="D", array=t),
+            fits.Column(name="FLUX", format="10E", array=np.zeros((len(t), 10))),
+        ]
+    )
+    table.header.update(TSTART=1000.0, TIMEDEL=1 / 720)
+    aperture = fits.ImageHDU(np.eye(5))
+    stream = BytesIO()
+    fits.HDUList([primary, table, aperture]).writeto(stream)
+    raw = stream.getvalue()
+    calls = []
+
+    def read(session, url, lo, hi):
+        calls.append(hi - lo)
+        return raw[lo:hi], len(raw)
+
+    monkeypatch.setattr(cutout, "_read", read)
+    with cutout.window("test", 42, 1, 1001.0, 0.05) as hdus:
+        subset = hdus[1].data["TIME"]
+        np.testing.assert_array_equal(
+            subset[abs(subset - 1001.0) <= 0.05], t[abs(t - 1001.0) <= 0.05]
+        )
+        np.testing.assert_array_equal(hdus[2].data, aperture.data)
+    assert len(calls) == 3 and sum(calls) < len(raw)
+    assert cutout.window("test", 43, 1, 1001.0, 0.05) is None
+    # A bad row-time estimate must trigger full-file fallback.
+    table.header.update(TSTART=1000.2)
+    stream = BytesIO()
+    fits.HDUList([primary, table, aperture]).writeto(stream)
+    raw = stream.getvalue()
+    assert cutout.window("test", 42, 1, 1001.0, 0.05) is None
+
+
+def test_warmup_reuse_and_legacy_checkpoint(fixture_cache, monkeypatch, tmp_path):
+    from ispy.seasons import warmup
+    from unittest.mock import Mock
+
+    settings = Settings(n_flares=5, seed=42)
+    db = Catalog(fixture_cache, None)
+    with db.db:
+        db.db.execute("DELETE FROM records WHERE flare_id='lin24-1'")
+        db.db.execute("DELETE FROM records WHERE flare_id='lin24-2'")
+
+    def inspect(row, cache, known):
+        return record(f"lin24-{int(row[0])}"), (
+            np.array([-100.0, 0.0, 6000.0, 6800.0]),
+            np.array([0.0, 1.0, 0.8, 0.0]),
+        )
+
+    check = Mock(side_effect=inspect)
+    monkeypatch.setattr("ispy.seasons.library.inspect", check)
+    assert warmup(settings, fixture_cache, status_only=True)["remaining"] == 2
+    check.assert_not_called()
+    assert warmup(settings, fixture_cache, remote=None, limit=1)["remaining"] == 1
+    summary = warmup(settings, fixture_cache, remote=None)
+    assert summary["remaining"] == 0 and check.call_count == 2
+    assert sum(c["ready"] for c in summary["by_class"].values()) == 3
+    other = Settings(n_flares=5, seed=53, pool_seed=42)
+    assert warmup(other, fixture_cache, remote=None)["attempts"] == 0
+    out = tmp_path / "legacy"
+    with pytest.raises(RuntimeError, match="host limit"):
+        simulate(settings, out, fixture_cache, max_hosts=1, remote=None)
+    path = out / "checkpoint.json"
+    state = json.loads(path.read_text())
+    del state["config"]["pool_seed"]
+    path.write_text(json.dumps(state))
+    result = simulate(settings, out, fixture_cache, remote=None, resume=True)
+    assert result["qualified"] == 5 and result["session"]["seconds_per_qualified"] > 0
+    assert check.call_count == 2
+
+
+def test_pool_matches_live_candidates(tmp_path):
+    rng = np.random.default_rng(4)
+    rows = {k: np.zeros((1200, 9)) for k in KINDS}
+    for r in rows.values():
+        r[:, 0] = np.arange(len(r))
+        r[:, 4] = np.sort(rng.uniform(31.0, 37.0, len(r)))
+    lib = Library(tmp_path, rows, Catalog(tmp_path, None), 42, pool=4)
+    pool = {(k, int(row[0])) for k, row in lib.pool_rows(32, 36)}
+    assert all(
+        (k, i) in pool
+        for k in KINDS
+        for e in np.linspace(32.0, 36.0, 50)
+        for group in lib.candidates(k, e)
+        for i in group
+    )
+    lib.close()
+
+
+@pytest.mark.parametrize(
+    "decision,queries",
+    [
+        ("clean", 1),
+        ("ambiguous", 0),
+        ("neighbor_contamination", 0),
+        ("unknown_moving_object", 1),
+    ],
+)
+def test_only_conclusive_pixel_rejections_skip_skybot(
+    tmp_path, monkeypatch, decision, queries
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from ispy.seasons import vetting
+
+    t = 1500.0 + np.arange(-40, 41) / 720.0
+    data = np.ones((len(t), 3, 3))
+    data[40, 1, 1] += 1.0
+    pixels = SimpleNamespace(
+        time=SimpleNamespace(btjd=t),
+        flux=SimpleNamespace(value=data),
+        pipeline_mask=np.ones((3, 3), dtype=bool),
+        quality_mask=np.ones(len(t), dtype=bool),
+        hdu=[None, SimpleNamespace(data={"TIMECORR": np.zeros(len(t))})],
+        pos_corr1=np.zeros(len(t)),
+        pos_corr2=np.zeros(len(t)),
+        sector=7,
+        wcs=SimpleNamespace(all_world2pix=lambda *_: (1, 1)),
+    )
+    query = Mock(return_value="")
+    monkeypatch.setattr(vetting, "pixels", lambda *_: pixels)
+    monkeypatch.setattr(vetting, "skybot", query)
+    monkeypatch.setattr(vetting, "motion", lambda *_: (decision, 0.0, "pixel test"))
+    rec, _ = vetting.inspect(
+        [4, 42, 15.0, 10.0, 34.0, 1499.995, 1500.0, 1500.005, 0.0], tmp_path
+    )
+    assert rec["classification"] == decision
+    assert query.call_count == queries
