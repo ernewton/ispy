@@ -1,0 +1,2 @@
+flare_id,tic_id,sector,peak_btjd,classification,skybot_match,motion_significance,vetting_version,classified_at,reason
+lin24-10820,25132999,7,1497.7989,ambiguous,,0.0,1,2026-12-19T20:30:33.621726+00:00,inadequate coverage
