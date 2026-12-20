@@ -30,18 +30,34 @@ A run writes its checkpoint after initialization, every 2,500 active hosts or te
 
 ## Running the notebook on the Roman Research Nexus
 
-Use a persistent checkout and the [Nexus kernel tools](https://spacetelescope.github.io/roman_notebooks/markdown/software.html). From a JupyterLab terminal in the repository root, create a new kernel only if you do not already have one.
+Keep the repository, cache and runs in your [persistent home or team directory](https://spacetelescope.github.io/roman_notebooks/markdown/jupyter.html). An environment under `/opt/conda` can disappear on a server restart. Use the [Nexus kernel tools](https://spacetelescope.github.io/roman_notebooks/markdown/software.html) to create a persistent environment. The name `ispy-rrn` keeps it separate from any older `ispy` installation.
+
+From **File → New → Terminal**, go to the repository root. When updating an existing feature checkout, close the tutorial first. If you have edits or saved outputs in the tracked notebook, save a copy and stash just that file before pulling.
+
+```bash
+git status --short --branch
+# Only if the tutorial has local changes
+git stash push -m "Save my previous flare tutorial" -- 'tutorials/ispy Flare Seasons.ipynb'
+git switch feature/flare-seasons
+git pull --ff-only origin feature/flare-seasons
+```
+
+Create the environment once. The [environment file](environment-nexus.yml) supplies Python 3.12 and the Jupyter kernel tools. The editable install reads the package from this checkout.
 
 ```bash
 kernel-list
-# For a new environment only
-kernel-create ispy 3.12 "Python (ispy)"
-source kernel-activate ispy
-conda install --yes pip ipython ipykernel
+# Skip creation if ispy-rrn already exists
+kernel-create ispy-rrn ./environment-nexus.yml "Python (ispy Nexus)"
+source kernel-activate ispy-rrn
 python -m pip install -e '.[seasons]'
+python -c 'import sys, ispy; from ispy.seasons import Settings; print(sys.executable, ispy.__file__, Settings(n_flares=5).source)'
 ```
 
-Open the tutorial and select **Python (ispy)** from the notebook kernel menu. For an existing installation, save any notebook edits separately, close the notebook, update the feature branch with `git pull --ff-only origin feature/flare-seasons`, then reopen and restart the kernel. Use `RUN = True` to prepare missing files and generate five qualifying flares. The sample writes to `runs/seli-pilot-42` and can resume from that directory. The default cache is `.ispy-cache` in the checkout. For terminal commands use the same `--cache` path printed by the notebook.
+In later sessions, select **Python (ispy Nexus)** in the notebook. For terminal work, run `source kernel-activate ispy-rrn` in each new terminal. Kernel selection in the notebook is independent of terminal activation. If the kernel is missing, refresh JupyterLab and check `kernel-list` before recreating anything.
+
+1. Open [ispy Flare Seasons](tutorials/ispy%20Flare%20Seasons.ipynb), select the kernel and restart it after any code update. The first code cell should show the same Python and ispy paths as the terminal check. The default source should be `seli`.
+2. Set `RUN = True`, keep `N_FLARES = 5` and run all cells. The first run prepares missing reference files. Look for five qualified events, zero session donor fetches, and a `COMPLETE` marker in `runs/seli-pilot-42`. The default cache is `.ispy-cache` in the checkout. Use the same path for terminal commands.
+3. For a larger run, set `N_FLARES = 1000` and run all cells again. With the example settings this creates `runs/seli-1000-42` and reuses the cache. Both runs start with the same seed, so the pilot overlaps the larger sample. Keep the pilot separate. The notebook reports repeated donor IDs and their counts. For a different model or format choose a fresh `OUT` path.
 
 ## Speed and diversity
 
