@@ -176,7 +176,7 @@ def fixture_cache(tmp_path):
 
 
 def test_exact_resume_and_formats(fixture_cache, tmp_path):
-    s = Settings(n_flares=8, seed=7)
+    s = Settings(source="tess", n_flares=8, seed=7)
     out = tmp_path / "resume"
     with pytest.raises(RuntimeError, match="host limit"):
         simulate(s, out, fixture_cache, max_hosts=1, remote=None)
@@ -221,7 +221,7 @@ def test_exact_resume_and_formats(fixture_cache, tmp_path):
 
 
 def test_fraction(fixture_cache, tmp_path):
-    s = Settings(season_fraction=1e-8, seasons=6, format="parquet")
+    s = Settings(source="tess", season_fraction=1e-8, seasons=6, format="parquet")
     stats = simulate(s, tmp_path / "six", fixture_cache, remote=None)
     assert stats["processed"] <= stats["stars_sampled"]
     assert stats["qualified"] >= stats["retained"]
@@ -313,23 +313,36 @@ def test_failed_inspection_not_cached(fixture_cache, monkeypatch):
 def test_resource_and_resume_guards(fixture_cache, tmp_path):
     out = tmp_path / "stop"
     with pytest.raises(ValueError):
-        Settings(n_flares=1.5)
+        Settings(source="tess", n_flares=1.5)
     with pytest.raises(ValueError):
-        Settings(n_flares=4, season_fraction=0.01)
+        Settings(source="tess", n_flares=4, season_fraction=0.01)
     with pytest.raises(RuntimeError, match="Disk budget"):
         simulate(
-            Settings(n_flares=4), out, fixture_cache, remote=None, max_disk_gb=0.01
+            Settings(source="tess", n_flares=4),
+            out,
+            fixture_cache,
+            remote=None,
+            max_disk_gb=0.01,
         )
     with pytest.raises(ValueError, match="identical"):
-        simulate(Settings(n_flares=5), out, fixture_cache, remote=None, resume=True)
+        simulate(
+            Settings(source="tess", n_flares=5),
+            out,
+            fixture_cache,
+            remote=None,
+            resume=True,
+        )
     with pytest.raises(FileExistsError):
-        simulate(Settings(n_flares=4), out, fixture_cache, remote=None)
+        simulate(Settings(source="tess", n_flares=4), out, fixture_cache, remote=None)
 
 
 def test_six_empty(fixture_cache, tmp_path):
     out = tmp_path / "empty"
     stats = simulate(
-        Settings(season_fraction=1e-30, seasons=6), out, fixture_cache, remote=None
+        Settings(source="tess", season_fraction=1e-30, seasons=6),
+        out,
+        fixture_cache,
+        remote=None,
     )
     assert stats["processed"] == stats["intrinsic"] == 0
     assert len(pq.read_table(out / "truth/selection.parquet")) == 0
@@ -422,7 +435,7 @@ def test_skybot_resume_does_not_count_failures(fixture_cache, tmp_path, monkeypa
     from unittest.mock import Mock
 
     out = tmp_path / "paused"
-    settings = Settings(n_flares=5)
+    settings = Settings(source="tess", n_flares=5)
     real_fetch = Library.fetch
     monkeypatch.setattr(
         Library, "fetch", Mock(side_effect=EpochUnavailable("temporary gap"))
@@ -488,7 +501,7 @@ def test_warmup_reuse_and_legacy_checkpoint(fixture_cache, monkeypatch, tmp_path
     from ispy.seasons import warmup
     from unittest.mock import Mock
 
-    settings = Settings(n_flares=5, seed=42)
+    settings = Settings(source="tess", n_flares=5, seed=42)
     db = Catalog(fixture_cache, None)
     with db.db:
         db.db.execute("DELETE FROM records WHERE flare_id='lin24-1'")
@@ -508,7 +521,7 @@ def test_warmup_reuse_and_legacy_checkpoint(fixture_cache, monkeypatch, tmp_path
     summary = warmup(settings, fixture_cache, remote=None)
     assert summary["remaining"] == 0 and check.call_count == 2
     assert sum(c["ready"] for c in summary["by_class"].values()) == 3
-    other = Settings(n_flares=5, seed=53, pool_seed=42)
+    other = Settings(source="tess", n_flares=5, seed=53, pool_seed=42)
     assert warmup(other, fixture_cache, remote=None)["attempts"] == 0
     out = tmp_path / "legacy"
     with pytest.raises(RuntimeError, match="host limit"):
@@ -516,6 +529,7 @@ def test_warmup_reuse_and_legacy_checkpoint(fixture_cache, monkeypatch, tmp_path
     path = out / "checkpoint.json"
     state = json.loads(path.read_text())
     del state["config"]["pool_seed"]
+    del state["config"]["source"]
     path.write_text(json.dumps(state))
     result = simulate(settings, out, fixture_cache, remote=None, resume=True)
     assert result["qualified"] == 5 and result["session"]["seconds_per_qualified"] > 0

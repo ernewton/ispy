@@ -11,7 +11,7 @@ python -m pip install -e '.[seasons]'
 roman-flares simulate --n-flares 5 --dry-run
 ```
 
-Choose a fixed number of qualifying flares or a fraction of the survey. The generator writes light curves only for hosts that meet the four-visit screen. It keeps binned counts for every draw and shares TESS donor classifications through the [classifications branch](https://github.com/ernewton/ispy/tree/classifications).
+Choose a fixed number of qualifying flares or a fraction of the survey. The generator writes light curves only for hosts that meet the four-visit screen. Run `roman-flares setup` once to prepare the Lin catalog and [Seli et al. profiles](https://zenodo.org/records/14179313). Generation then runs offline, tracks every draw and reports template reuse. An optional pixel and SkyBoT audit shares donor classifications through the [classifications branch](https://github.com/ernewton/ispy/tree/classifications).
 
 ## Getting started
 

@@ -1,6 +1,6 @@
-# Roman flare injections on AWS
+# Roman flare injections on the Nexus and AWS
 
-Generate a set of F146 light curves for an independent recovery study. Start with the [walkthrough notebook](tutorials/ispy%20Flare%20Seasons.ipynb) or the commands below. The preview needs no mission downloads. Use a persistent volume for the cache and outputs.
+Generate a set of F146 light curves for an independent recovery study. Start with the [walkthrough notebook](tutorials/ispy%20Flare%20Seasons.ipynb) or the commands below. The preview needs no mission downloads. Use a persistent volume for the cache and outputs. Default generation uses precomputed TESS profiles from Seli et al. After the one-time setup, it runs offline without TESS pixel downloads, SkyBoT requests or Git operations.
 
 ## Install and size a pilot
 
@@ -14,15 +14,17 @@ export ISPY_CACHE="$HOME/ispy-data/cache"
 roman-flares simulate --n-flares 5 --format both --dry-run
 ```
 
-For a writable public catalog, configure an HTTPS Git credential helper on the server, for example with `gh auth login` and `gh auth setup-git` if GitHub CLI is installed. Public reads work without write permission. Avoid embedding a token in a URL. See [shared classifications](#shared-classifications) before starting a run.
+If you already have an editable install, update the checkout and restart Python. Keep your existing cache. Run setup again to add the Seli files, then choose a **new** output directory. To finish a legacy checkpoint use `--source tess` and the original settings.
 
 ```bash
 roman-flares setup
 roman-flares simulate --n-flares 5 --seasons 1 --seed 42 --format both \
-    --max-disk-gb 10 --output "$HOME/ispy-data/pilot"
+    --max-disk-gb 10 --output "$HOME/ispy-data/seli-pilot-42"
 ```
 
-Setup downloads the published Lin tables, the SVO F146 response, CALSPEC Vega, an extinction law and Castelli–Kurucz atmospheres. It builds small lookup tables and records source URLs and SHA-256 digests. It needs about 50 MB. An import warning about a missing default Vega spectrum can occur without a full CDBS installation. The season code loads its own Vega file. Repeat setup in a separate cache to try a different `--flare-temp` in kelvin.
+Setup downloads the published Lin tables, Seli Table 3 and original scaled time and flux files, the SVO F146 response, CALSPEC Vega, an extinction law and Castelli–Kurucz atmospheres. It verifies the pinned Lin and Seli inputs, builds lookup tables and records source URLs and SHA-256 digests. Allow **about 185 MB** for the reference directory, plus any previous pixel cache. An import warning about a missing default Vega spectrum can occur without a full CDBS installation. The season code loads its own Vega file. Use a separate cache to try a different `--flare-temp` in kelvin.
+
+Run `roman-flares warmup --status-only` to see the local profile counts. For the default source, setup has already prepared the full library. To include the latest public vetoes, run `roman-flares sync` before starting a new run. It can also publish pending classifications. See [shared classifications](#shared-classifications).
 
 A run writes its checkpoint after initialization, every 2,500 active hosts or ten minutes at host boundaries, and on handled interruptions. For a stopped run repeat the identical command with `--resume`. Increase the resource limits if needed. A changed seed, format, scientific setting or reference set requires a new output directory. Use one writer per cache and output directory. A completed run has a `COMPLETE` marker.
 
@@ -39,50 +41,18 @@ conda install --yes pip ipython ipykernel
 python -m pip install -e '.[seasons]'
 ```
 
-Open the tutorial and select **Python (ispy)** from the notebook kernel menu. After a code update, restart the kernel and rerun the notebook with the same settings, `RUN = True`, cache and output paths. The notebook checks for the saved checkpoint automatically. A zero host count at startup means no complete host has been processed yet. With an empty cache, screening TESS donors can take many minutes before that count advances.
+Open the tutorial and select **Python (ispy)** from the notebook kernel menu. For an existing installation, save any notebook edits separately, close the notebook, update the feature branch with `git pull --ff-only origin feature/flare-seasons`, then reopen and restart the kernel. Use `RUN = True` to prepare missing files and generate five qualifying flares. The sample writes to `runs/seli-pilot-42` and can resume from that directory. The default cache is `.ispy-cache` in the checkout. For terminal commands use the same `--cache` path printed by the notebook.
 
-### Recovering from service interruptions
+## Speed and diversity
 
-- SkyBoT occasionally returns an HTTP success code with an error about an epoch outside its database. The generator retries that timestamp up to five times using [equivalent TESS observer codes](https://ssp.imcce.fr/webservices/skybot/howto/conesearch/). A persistent coverage error defers the donor for the current session. The generator looks for another vetted donor in the same class under the original energy constraints. No error response is accepted as a clean search or written to the classification cache.
-- After three new coverage gaps in a single donor search, only already loaded candidates are considered. If the issue blocks selection, generation pauses at the last completed host. Resume later. Unresolved service failures do not count as undetectable or unsupported draws. The summary's `skybot_unavailable_donors` reports distinct deferred candidates in the final session, including prefetches.
-- A Git classification sync warning is independent of the simulation. Keep the cache. Verify Git access on the Nexus and retry with `roman-flares sync --cache /path/to/cache`, using the notebook's value of `CACHE`. The two-minute data quality warnings describe points filtered from TESS pixel files. The optional Lightkurve `tpfmodel` package is unused.
-
-## Preparing donors for repeated or large runs
-
-The first run spends most of its time fetching TESS data and vetting donor shapes. A single vetted donor can be used many times. The default pool with seed 42 and a log-energy range of 32–36 has 2,000 candidate donors including the wider matching margin. A change in the simulated population seed would normally select a new pool too. Set `--pool-seed 42` to reuse the same one across different population draws.
-
-After setup, use the same persistent cache as the notebook. Avoid simultaneous writers. The following commands inspect the current state, benchmark up to 32 new attempts and then fill the remaining pool. The last command can take hours and is optional. For a small sample, running the simulation directly may require fewer donors.
+A five-flare test using seed 42, both formats and no local vetoes produced 3.3 MB of output. It sampled 1,417 intrinsic flares, rejected 1,278 for cadence coverage and 134 for insufficient measured brightening, and used five distinct qualifying donors. This is a reproducibility check for one pilot. Measure throughput and reuse on your target machine before scaling up.
 
 ```bash
-roman-flares warmup --status-only
-roman-flares warmup --limit 32 --workers 4 --max-disk-gb 10
-roman-flares warmup --workers 4 --max-disk-gb 10
+roman-flares simulate --seed 43 --n-flares 100 --format parquet \
+    --output "$HOME/ispy-data/seli-timing" --max-disk-gb 10
 ```
 
-With the notebook's existing `settings` and `CACHE`, the equivalent Python calls are
-
-```python
-from ispy.seasons import warmup
-
-print(warmup(settings, CACHE, status_only=True))
-trial = warmup(settings, CACHE, limit=32, workers=4, max_disk_gb=10)
-if trial["attempts"]:
-    print("Estimated hours remaining", trial["remaining"] * trial["seconds"] / trial["attempts"] / 3600)
-# Optional full preparation
-# print(warmup(settings, CACHE, workers=4, max_disk_gb=10))
-```
-
-Status reads the local index without network calls. Class totals partition into rejected, ready, need_pixels and unclassified. The ready_long_enough count is the subset of ready donors whose duration could span four F146 exposures at some phase. It is an upper bound before accounting for phase, color visits and S/N. A pool with no such donors cannot produce an alert. A pool with very few eligible shapes can repeatedly inject the same donor, so inspect the event truth table for diversity before scaling up.
-
-Warmup uses the same donor pool, pixel checks and SkyBoT veto as simulation. It honors the same Git sync policy and retains pending classifications locally. Interrupting and rerunning reuses completed work. If the cache is incomplete, the simulator still checks missing donors on demand. Warmup never changes the star, energy or alert rules. Keep the same cache, pool seed, template count per bin and energy interval for production. Avoid changing settings on an existing checkpoint.
-
-For example, a separate timing run after a seed-42 warmup could use
-
-```bash
-roman-flares simulate --pool-seed 42 --seed 43 --n-flares 100 --output "$HOME/ispy-data/timing"
-```
-
-Read `report["session"]` in Python or `session` in `summary.json`. The measured wall time per new qualifying event includes selection, waiting for donors and final export. Donor wait is part of selection. This measurement excludes setup, initial catalog sync and any separate warmup. A resumed session exports earlier retained hosts as well. For an end-to-end cost estimate, add one-time preparation time divided by the total planned number of qualifying events. Use measurements from the target machine. The first few hosts on a cold cache are a poor predictor of throughput once the pool is ready.
+Read `session.seconds_per_qualified` in `summary.json` for the latest session's selection and export time per new qualifying event. It excludes setup and initialization. A resumed session exports earlier retained hosts too. The default source should show zero donor fetches and zero wait for donors. Use `donor_reuse.qualified` for the number of distinct passing profiles, maximum uses and ten most frequent IDs. The `retained` entry also counts subthreshold companions on saved hosts. The per-donor table is in `truth/donor_reuse.parquet`. Report reuse for the actual qualifying sample, since the cadence and noise cuts favor a subset of the library.
 
 ## What to sample
 
@@ -107,9 +77,9 @@ Approximate final photometry allowances in decimal MB for **100 retained hosts**
 | FITS | 47 | 282 |
 | Both | 80 | 478 |
 
-Allow another 6.4 MB per 100 one-season hosts for staging, plus truth, classification and donor caches. Setup and first-time donor vetting can dominate a small pilot. A fixed-pool setting of `--templates-per-bin 16` can still require hundreds of downloads. A smaller pool reduces diversity and can increase the unsupported count. The pixel cache evicts older downloads after each batch above the smaller of 2 GB and 20% of `--max-disk-gb`. Compressed snippets remain for reuse.
+Allow another 6.4 MB per 100 one-season hosts for staging, plus truth tables and the shared cache. The default source needs no growing pixel cache. For optional audits and legacy pixel runs, the pixel cache evicts older downloads after each batch above the smaller of 2 GB and 20% of `--max-disk-gb`. Compressed snippets remain for reuse.
 
-The disk check includes the current run and cache. It checks free space, leaves 20% headroom within the requested budget (default 50 GB), and reserves space for export at checkpoints. Downloads and writes between checks may temporarily go over budget. This is a guard, not an OS quota. Setup, other run directories and unrelated files on the volume need separate space. Inspect `output_bytes` and `cache_bytes` in the summary or use `du -sh` for actual usage. Control concurrency with `--workers` (default 2) and checkpoint intervals with `--checkpoint`. Use `--max-hosts` to bound the number of hosts with events processed before pausing.
+The disk check includes the current run and cache. It checks free space, leaves 20% headroom within the requested budget (default 50 GB), and reserves space for export at checkpoints. Downloads and writes between checks may temporarily go over budget. This is a periodic estimate. Setup, other run directories and unrelated files on the volume need separate space. Inspect `output_bytes` and `cache_bytes` in the summary or use `du -sh` for actual usage. Use `--workers` for concurrent pixel checks (default 2) and `--checkpoint` for simulation checkpoint intervals. Use `--max-hosts` to bound the number of hosts with events processed before pausing.
 
 ## Model and limitations
 
@@ -133,19 +103,63 @@ For each type the rate in an energy bin is the normalization times the fraction 
 
 The parser joins [Table 9](https://content.cld.iop.org/journals/1538-3881/168/6/234/revision1/ajad7956t9_mrt.txt) to [Table 10](https://content.cld.iop.org/journals/1538-3881/168/6/234/revision1/ajad7956t10_mrt.txt) on TIC ID. It applies approximate Gaia color and absolute-magnitude cuts in `reference.lin`, requires finite positive energies and ordered start, peak and end times. The resulting M/K/G donor pools contain 150,879 / 47,754 / 33,903 rows before vetting. These are pipeline counts, which differ from the paper's sample totals. The class boundaries in BP−RP are 0.63, 1.0, 1.95 and 5.3 from G through M.
 
-Choose donors from a seeded random pool in each stratum, first within 0.1 dex and then within a factor of two. The stellar class is always held fixed. A wider match is flagged. When the pool contains no usable event, the draw counts as `unsupported`. It contributes no injected flux. A TESS event can appear multiple times. Consider splitting by donor ID to avoid leakage in downstream analyses.
+### Default empirical profiles
 
-### Vetting and conversion
+We use the [Seli et al. flare catalog and shapes](https://zenodo.org/records/14179313) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Please cite [Seli et al.](https://arxiv.org/abs/2412.12989), Lin and Wilson when using these simulations. The following transformations apply to the Seli data.
+
+1. Join 121,895 visually vetted profiles to usable Lin rows by TIC and peak BTJD within 120 s. Each side must have exactly one candidate. In the default energy interval, 70,301 pairs meet this criterion.
+2. Restore seconds from the original scaled times using the Seli half-maximum width in minutes. Crop about the Seli peak to the donor's Lin start and end. Reject inconsistent arrays, missing peak samples, fewer than three samples, gaps over 181 s, edges missing by over 125 s or no positive signal. Smooth with a 0.7-cadence Gaussian, clip negative flux excesses and add 60 s zero-ended tapers. The resulting library has **69,431 profiles** in the default energy interval before local vetoes. Totals in `seli.json` cover all energies.
+
+| Lin stellar class | Usable profiles | Long enough at native duration for four visits at some phase |
+| --- | ---: | ---: |
+| M | 48,421 | 7,917 |
+| K | 15,256 | 2,870 |
+| G | 5,754 | 1,132 |
+
+3. Draw a target start-to-end duration uniformly from the **full usable Lin sample** in the same class and 0.1 dex energy bin, clipped to the requested range. This includes rows with no Seli match. Lin supplies the population and rates. The Seli match rate never weights those draws.
+4. Select uniformly with replacement among eligible profiles in the same class, within 0.1 dex in **both** Lin energy and duration. If empty, widen both tolerances to a factor of two and flag the wider match. Hold the stellar class fixed. If no match exists, count the event as `unsupported` and inject no flux. There is no per-bin cap.
+5. Stretch the donor time axis about peak to match the target duration, keeping the two 60 s tapers fixed. Normalize the area after stretching. The native-duration counts above ignore time scaling, phase, color visits and S/N. A qualifying profile can come from outside this native-duration subset.
+
+Visual inspection and profile extraction in [Seli et al. §2](https://arxiv.org/pdf/2412.12989#page=4) can preferentially remove complex flares. Matching the Lin duration distribution helps preserve long events but cannot restore missing morphologies. Residual moving-object and neighbor contamination is uncalibrated. Existing local rejections and ambiguities exclude donors. An unexamined shape can be used and has a null `vetting_version`. The simulator never assigns it a clean classification. Consider splitting by donor ID or TIC to avoid leakage in downstream analyses.
+
+### Optional pixel audit
+
+The sample is drawn without replacement from the matched library before applying local verdicts. Existing decisions count toward the sample and need no network recheck. A sample size of 300–500 is a starting point. Use a large enough sample for the desired statistical precision.
+
+```bash
+roman-flares audit --count 300 --strategy random --seed 42 --output audits/random-42.csv
+roman-flares audit --count 300 --strategy stratified --seed 43 --output audits/stratified-43.csv
+roman-flares audit --count 100 --strategy risk --seed 44 --output audits/risk-44.csv
+```
+
+- **Random** samples profiles uniformly. This estimates label frequencies among library profiles. A separate weighting is needed to describe the injected or qualifying population.
+- **Stratified** cycles through groups defined by class, energy decade and Lin duration with breaks at 36, 60 and 120 minutes. This improves coverage of sparse groups.
+- **Risk** alternates the most symmetric profiles by integrated excess before and after peak with the most energetic donors. It is a diagnostic for suspicious events. Neither targeted strategy is representative of overall contamination.
+
+Audits can take hours. The CSV records the donor ID, Seli row, selection variables, cached status, verdict and reason. Keep `ambiguous` and `unresolved` separate from clean or confirmed contamination. Service failures stay unresolved and never enter the public index. Retry the same seed and strategy with a new output filename to reuse completed checks. Different strategies can overlap. Run audits between simulations, since changes in donor eligibility or revision invalidate a checkpoint.
+
+### Pixel checks and legacy mode
+
+To use the earlier, slower pixel-only generator, specify `--source tess` on setup, warmup and simulation. The default legacy pool samples up to 16 candidates per 0.1 dex and class, including an energy margin. Set `--pool-seed` to reuse the pool across population seeds. It selects only pixel-vetted clean events in the same class, tries 0.1 dex in energy then a factor of two, and preserves the native duration.
+
+```bash
+roman-flares warmup --source tess --status-only
+roman-flares warmup --source tess --limit 32 --workers 4 --max-disk-gb 10
+```
+
+The following checks apply to audits and the legacy source.
 
 A sector index in `sectors.csv` uses filename patterns from the [MAST SPOC download scripts](https://archive.stsci.edu/tess/bulk_downloads/bulk_downloads_ffi-tp-lc-dv.html) for sectors 1–72. The code first reuses any local file. Otherwise it requests FITS headers, a time window and the aperture via HTTP byte ranges from the [public AWS TESS mirror](https://registry.opendata.aws/tess/). It checks the TIC, sector and actual timestamp coverage. If a slice cannot be verified, the code falls back to the full MAST file and then a Lightkurve archive search. It extracts quality-filtered two-minute aperture photometry, fits a local linear baseline on both sides of the event, smooths with a 0.7-cadence Gaussian, clips negative excesses and tapers to zero at the edges.
 
-The local pixel test runs first. A weak, ambiguous or off-target signal that would be rejected regardless of the ephemeris needs no SkyBoT lookup. For each possible clean donor and each moving centroid that needs identification, the code removes the TESS barycentric correction and queries [SkyBoT](https://ssp.imcce.fr/webservices/skybot/howto/conesearch/) for observer C57 at intervals of at most an hour. Linear tracks are compared to the pipeline aperture with a 1.5 pixel margin plus position uncertainty. Pointing-corrected difference-image centroids are fit with constant and linear models. The motion score uses the weighted improvement in squared residuals. A score of at least 5 and displacement of at least 0.75 pixels flags motion. An offset over one pixel flags a neighbor. Marginal motion, a nearby predicted track, weak centroids or incomplete coverage can make a result ambiguous. Only clean donors are eligible. These cuts are heuristics. They have no measured contamination or completeness calibration. Network failures trigger retries and a resumable stop instead of a clean label.
+The local pixel test runs first. A weak, ambiguous or off-target signal that would be rejected regardless of the ephemeris needs no SkyBoT lookup. For each possible clean donor and each moving centroid that needs identification, the code removes the TESS barycentric correction and queries [SkyBoT](https://ssp.imcce.fr/webservices/skybot/howto/conesearch/) for observer C57 at intervals of at most an hour. Linear tracks are compared to the pipeline aperture with a 1.5 pixel margin plus position uncertainty. Pointing-corrected difference-image centroids are fit with constant and linear models. The motion score uses the weighted improvement in squared residuals. A score of at least 5 and displacement of at least 0.75 pixels flags motion. An offset over one pixel flags a neighbor. Marginal motion, a nearby predicted track, weak centroids or incomplete coverage can make a result ambiguous. Only the legacy generator requires a clean pixel verdict for every donor. These cuts are heuristics. They have no measured contamination or completeness calibration. For a persistent SkyBoT coverage failure, legacy generation defers that donor. If no alternate is available it can stop at a recoverable host boundary. Resume the run when coverage returns.
 
-Each class samples uniformly from a coarse dwarf temperature and radius sequence in `reference.py`. Use the packaged SPHINX models through 4000 K and solar-metallicity Castelli–Kurucz spectra at log g = 4.5 for warmer hosts. Solve for distance at the drawn F146 with E(B−V) = 0.3 per kpc capped at 6, using the ispy extinction law with R_V = 2.1. Compute the host's unextinguished TESS luminosity with the Lin TESS zero point. Scale the observed template to unit area in seconds, multiply by E_TESS/L_TESS, then convert the flare-to-star contrast using ispy's 9000 K blackbody and the reddened F146 responses. This preserves the sampled TESS equivalent duration before color conversion. The donor's temporal shape and duration remain fixed.
+### Conversion to Roman
+
+Each class samples uniformly from a coarse dwarf temperature and radius sequence in `reference.py`. Use the packaged SPHINX models through 4000 K and solar-metallicity Castelli–Kurucz spectra at log g = 4.5 for warmer hosts. Solve for distance at the drawn F146 with E(B−V) = 0.3 per kpc capped at 6, using the ispy extinction law with R_V = 2.1. Compute the host's unextinguished TESS luminosity with the Lin TESS zero point. Scale the observed template to unit area in seconds, multiply by E_TESS/L_TESS, then convert the flare-to-star contrast using ispy's 9000 K blackbody and the reddened F146 responses. This preserves the sampled TESS equivalent duration before color conversion. The selected empirical shape sets the relative rise and decay times.
 
 ### Visits and screen
 
-Each idealized season starts at JD 2461447.76 plus a multiple of 365.25/2 days (multipliers 0, 1, 2, 7, 8, 9). A 70.7 day window has 8,385 slots spaced by 12.1418 minutes. Slots 2 and 19 of each zero-based 34-slot cycle are F213 and F087. The 7,891 remaining visits are F146. Exposure integration uses 55 s to approximate the Wilson noise model. These are simulation assumptions, not an official Roman ephemeris.
+Each idealized season starts at JD 2461447.76 plus a multiple of 365.25/2 days (multipliers 0, 1, 2, 7, 8, 9). A 70.7 day window has 8,385 slots spaced by 12.1418 minutes. Slots 2 and 19 of each zero-based 34-slot cycle are F213 and F087. The 7,891 remaining visits are F146. Exposure integration uses 55 s to approximate the Wilson noise model. The calendar is idealized.
 
 Peaks are uniform in the selected windows. Fluxes from simultaneous events add. Require four consecutive measured F146 excesses of at least three times the quiescent rms within a flare's support. Color visits, invalid samples and seasonal gaps break runs. Coincident flares can help one another pass and are flagged. Noise is drawn in blocks so the screening values are exactly the ones in the exported series. This screen does not run a recovery pipeline or create negative controls.
 
@@ -153,7 +167,9 @@ Peaks are uniform in the selected windows. Fluxes from simultaneous events add. 
 
 The separate [classifications branch](https://github.com/ernewton/ispy/tree/classifications) holds append-only CSV batches with a checksum in each filename. Keys such as `lin24-3` are one-based data-row numbers in the pinned Table 9 release. Git stores IDs, sector, peak time, decision, motion score, SkyBoT match, reason, revision and timestamp. No pixel files, snippets or simulated light curves are shared.
 
-The default run fetches the branch on startup, checks a local SQLite index before each new template, syncs after 100 new records or ten minutes at sync points, and flushes on shutdown. Previously rejected donors need no downloads. A clean label with no local snippet still requires extracting its photometry, with the classification checks skipped. If a push fails, results remain pending locally. Read-only users can still reuse the shared cache. The code retries racing pushes without force. Conflicting labels at the same revision are withheld locally for review.
+The default simulator reads a frozen snapshot of the local SQLite index and records the eligible ID and revision digest. Run `roman-flares sync` once to refresh that index from GitHub if desired. A new cache with no sync has no pixel verdicts. The optional audit and legacy pixel generator fetch the branch on startup, sync after 100 new records or ten minutes at sync points, and flush on shutdown. A clean label with no local snippet still requires photometry extraction for the legacy generator only.
+
+For a writable public catalog configure an HTTPS Git credential helper, for example with `gh auth login` and `gh auth setup-git`. Avoid embedding a token in a URL. If a push fails the local records remain pending. Read-only users can reuse the shared cache. The code retries racing pushes without force. Conflicting labels at the same revision are withheld locally for review.
 
 ```bash
 roman-flares sync
@@ -161,7 +177,7 @@ roman-flares sync
 roman-flares revet --flare-id lin24-3
 ```
 
-Run `simulate --no-sync` with the usual sampling arguments for local-only Git behavior. New records then stay pending and a later sync can publish them. For a separate catalog set `ISPY_CATALOG_REMOTE` to another repository with a classifications branch and use a **separate cache directory**. Seeded draws depend on the available donor labels. Save the manifest, summary and event revisions, and preserve a copy of the cache when reproducing an exact study.
+Add `--no-sync` to an audit or legacy simulation for local-only Git behavior. New records then stay pending and a later sync can publish them. For a separate catalog set `ISPY_CATALOG_REMOTE` to another repository with a classifications branch and use a **separate cache directory**. Seeded draws depend on the available donor labels. Save the manifest, summary and event revisions, and preserve a copy of the cache when reproducing an exact study.
 
 ## Output and handoff
 
@@ -171,10 +187,11 @@ Run `simulate --no-sync` with the usual sampling arguments for local-only Git be
 | `meta.parquet` | Name, filename and vartype = fl. This reveals the class. |
 | `fits/FL_*.fits` | F146 only. Normalized flux bsf = F/F0 and dia_flux = bsf − 1, with errors in the same units. Negative fluxes are preserved. Unavailable x, y, gain and color fields use −999. |
 | `truth/stars.parquet` | Retained hosts, temperatures in K, radii in solar units, distances in pc, extinction, luminosities in erg/s, noise and conversion factors. |
-| `truth/events.parquet` | Modeled events on retained hosts including subthreshold companions, donor revision, energy, duration, peak, overlap and measured and noiseless run lengths. |
+| `truth/events.parquet` | Modeled events on retained hosts including subthreshold companions, source, Lin row ID, TIC, one-based Seli row, peak offset in seconds, Seli width in minutes, optional audit revision, energies, target and donor durations before tapers, time scaling factor, duration including tapers, overlap and measured and noiseless run lengths. |
+| `truth/donor_reuse.parquet` | Counts per Lin flare ID for all events on retained hosts and the qualifying subset. |
 | `truth/selection.parquet` | Counts across **all** draws by class, 1 mag bin, 0.1 dex bin, duration in minutes and outcome. |
 | `summary.json`, `manifest.json`, `checkpoint.json` | Counts, resources, configuration, reference digests, software versions and resume state. |
 
 Photometry follows the column layouts of [RGES-PIT FalsePositives](https://huggingface.co/datasets/RGES-PIT/FalsePositives) and the [light curve FITS definition](https://github.com/rges-pit/lightcurve_format_definition). FITS fluxes are relative, without detector ADU calibration. Provide only the requested photometry and appropriate metadata to the recovery team.
 
-For every completed run, `intrinsic = qualified + overflow + unsupported + undetectable`, where `undetectable = coverage + below_threshold`. The selection table preserves the full denominator without writing individual failed light curves. `retained` counts stars. For offline regression tests install pytest and run `python -m pytest tests/test_seasons.py -q`.
+For every completed run, `intrinsic = qualified + overflow + unsupported + undetectable`, where `undetectable = coverage + below_threshold`. The selection table preserves the full denominator without writing individual failed light curves. `retained` counts stars. For offline regression tests install pytest and run `python -m pytest tests/test_seasons.py tests/test_seli.py -q`.

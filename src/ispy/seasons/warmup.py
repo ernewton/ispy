@@ -14,6 +14,7 @@ from .model import EXPOSURE, KINDS, STEP
 from .output import budget, size
 from .reference import checksum
 from .vetting import EpochUnavailable
+from .seli import ProfileLibrary, load_profiles
 
 
 def inventory(library, settings):
@@ -75,6 +76,19 @@ def warmup(
         raise ValueError("Changed template reference. Rerun setup.")
     with np.load(path) as f:
         rows = dict(f)
+    if settings.source == "seli":
+        db = Catalog(cache, None)
+        info, bank = load_profiles(path.parent, meta)
+        library = ProfileLibrary(rows, bank, settings, db)
+        return dict(
+            source="seli",
+            catalog_rows=info["catalog_rows"],
+            **library.snapshot,
+            remaining=0,
+            attempts=0,
+            cache_bytes=size(cache),
+            note="Seli profiles are ready. Use audit for optional TESS pixel checks.",
+        )
     catalog = Catalog(cache, None if status_only else remote)
     disk = max_disk_gb * 1e9
     library = Library(

@@ -204,7 +204,10 @@ def photometry(folder, flare_temp):
     return result
 
 
-def prepare(folder, flare_temp=9000):
+def prepare(folder, flare_temp=9000, *, source="seli"):
+    """Download common references and optionally compile the Seli profile library."""
+    if source not in ("seli", "tess"):
+        raise ValueError("Expected source 'seli' or 'tess'")
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     if not 0 < flare_temp < 1e6:
@@ -223,4 +226,8 @@ def prepare(folder, flare_temp=9000):
         usable={k: len(v) for k, v in catalog.items()},
     )
     (folder / "reference.json").write_text(json.dumps(meta, indent=2))
+    if source == "seli":
+        from .seli import prepare_profiles
+
+        return dict(meta, seli=prepare_profiles(folder, catalog))
     return meta

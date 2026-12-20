@@ -1,5 +1,6 @@
 """RGES-PIT export contracts. Only truth/ contains simulation parameters."""
 
+from collections import Counter
 import json
 import shutil
 
@@ -47,6 +48,14 @@ EVENTS = pa.schema(
     [
         ("name", pa.string()),
         ("flare_id", pa.string()),
+        ("source", pa.string()),
+        ("donor_tic", pa.int64()),
+        ("seli_row", pa.int32()),
+        ("lin_minus_seli_s", pa.float64()),
+        ("seli_half_minutes", pa.float64()),
+        ("donor_duration_s", pa.float64()),
+        ("target_duration_s", pa.float64()),
+        ("time_scale", pa.float64()),
         ("vetting_version", pa.int32()),
         ("peak_jd", pa.float64()),
         ("log_energy", pa.float64()),
@@ -155,7 +164,9 @@ def export(out, state, time, filters, fmt):
                     )
                 )
             stars.append(dict(name=name, **star))
-            events.extend(dict(name=name, **e) for e in ev)
+            for e in ev:
+                e.setdefault("source", "tess")
+                events.append(dict(name=name, **e))
     finally:
         if writer:
             writer.close()
@@ -192,3 +203,31 @@ def export(out, state, time, filters, fmt):
     pq.write_table(
         pa.Table.from_pylist(bins, schema=schema), truth / "selection.parquet"
     )
+
+    all_uses = Counter(e["flare_id"] for e in events)
+    passes = Counter(e["flare_id"] for e in events if e["qualifies"])
+    uses = [
+        dict(flare_id=key, retained_events=count, qualified_events=passes[key])
+        for key, count in sorted(all_uses.items())
+    ]
+    schema = pa.schema(
+        [
+            ("flare_id", pa.string()),
+            ("retained_events", pa.int64()),
+            ("qualified_events", pa.int64()),
+        ]
+    )
+    pq.write_table(
+        pa.Table.from_pylist(uses, schema=schema), truth / "donor_reuse.parquet"
+    )
+
+    def stats(counts):
+        total = sum(counts.values())
+        return dict(
+            events=total,
+            unique=len(counts),
+            max_uses=max(counts.values(), default=0),
+            top=[dict(flare_id=k, uses=n) for k, n in counts.most_common(10)],
+        )
+
+    return dict(retained=stats(all_uses), qualified=stats(passes))

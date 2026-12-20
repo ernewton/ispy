@@ -70,6 +70,19 @@ class Catalog:
                 self.hits += 1
                 return dict(zip(FIELDS, row))
 
+    def decisions(self):
+        """Read the newest local classification for every donor in one snapshot."""
+        with self.lock:
+            rows = self.db.execute("""
+                SELECT r.flare_id, CAST(r.vetting_version AS INTEGER) AS revision,
+                       CASE WHEN c.flare_id IS NULL THEN r.classification
+                            ELSE 'ambiguous' END
+                FROM records r LEFT JOIN conflicts c ON c.flare_id=r.flare_id
+                ORDER BY revision
+            """)
+            # Later revisions overwrite older ones, as in lookup().
+            return {key: (revision, label) for key, revision, label in rows}
+
     def revision(self, key):
         """Latest record number, even when a label is in dispute."""
         with self.lock:

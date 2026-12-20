@@ -27,6 +27,7 @@ from .model import (
 )
 from .output import budget, export, save_json, size
 from .reference import DATA, SEQUENCE, checksum
+from .seli import ProfileLibrary, load_profiles
 
 # Approximate annual rates at the observed low-energy plateaus of Lin Fig 18.
 # Not derived from the flaring-host count! Include all surveyed stars.
@@ -47,6 +48,7 @@ class Settings:
     isolated: bool = False
     templates_per_bin: int = 16
     pool_seed: int = None
+    source: str = "seli"
 
     @property
     def donor_seed(self):
@@ -58,6 +60,12 @@ class Settings:
             for value in (self.seasons, self.seed, self.templates_per_bin)
         ) or (self.n_flares is not None and type(self.n_flares) is not int):
             raise ValueError("Counts and seed must be integers")
+        if self.source not in ("seli", "tess"):
+            raise ValueError("Expected source 'seli' or 'tess'")
+        if self.source == "seli" and (
+            self.pool_seed is not None or self.templates_per_bin != 16
+        ):
+            raise ValueError("Pool seeds and caps apply only to source='tess'.")
         if type(self.donor_seed) is not int or self.donor_seed < 0:
             raise ValueError("pool_seed must be a nonnegative integer")
         if (self.n_flares is None) == (self.season_fraction is None):
@@ -178,11 +186,20 @@ def history(pop, library, rng, i, j, time, filters):
     pieces = []
     for e in energies:
         peak = float(rng.choice(STARTS[: pop.settings.seasons]) + rng.uniform(0, DAYS))
-        item = library.choose(star["kind"], e, rng)
-        if item is None:
-            reasons.append((float(e), None, "unsupported"))
-            continue
-        row, (t, y) = item
+        if pop.settings.source == "seli":
+            duration = library.duration(star["kind"], e, rng)
+            item = library.choose(star["kind"], e, duration, rng)
+            if item is None:
+                reasons.append((float(e), duration + 120, "unsupported"))
+                continue
+            row, (t, y), meta = item
+        else:
+            item = library.choose(star["kind"], e, rng)
+            if item is None:
+                reasons.append((float(e), None, "unsupported"))
+                continue
+            row, (t, y) = item
+            meta = dict(wider_match=bool(abs(e - row[4]) > 0.1))
         idx = support(time, filters, peak, -t[0], t[-1])
         events.append(
             dict(
@@ -191,7 +208,9 @@ def history(pop, library, rng, i, j, time, filters):
                 peak_jd=peak,
                 log_energy=float(e),
                 donor_log_energy=float(row[4]),
-                wider_match=bool(abs(e - row[4]) > 0.1),
+                donor_tic=int(row[1]),
+                source=pop.settings.source,
+                **meta,
                 duration_s=float(t[-1] - t[0]),
             )
         )
@@ -318,12 +337,28 @@ def simulate(
         rows = dict(f)
     with np.load(ref / "spectra.npz") as f:
         pop = Population(settings, rows, dict(f))
-    out.mkdir(parents=True, exist_ok=True)
     check = out / "checkpoint.json"
     if resume:
         state = json.loads(check.read_text())
-        # Older checkpoints used the simulation seed for both random streams.
         state["config"].setdefault("pool_seed", None)
+        state["config"].setdefault("source", "tess")
+        if state["config"]["source"] != settings.source:
+            raise ValueError(
+                "Cannot mix profile sources. Use a new output directory, or resume the previous run with source="
+                + state["config"]["source"]
+            )
+    local = settings.source == "seli"
+    catalog = Catalog(cache, None if local else remote)
+    if local:
+        info, bank = load_profiles(ref, reference)
+        library = ProfileLibrary(rows, bank, settings, catalog)
+        reference = dict(reference, seli=info, donors=library.snapshot)
+        if settings.n_flares and not library.can_span_four:
+            raise ValueError(
+                "No available Seli profiles can span four visits for this energy interval."
+            )
+    out.mkdir(parents=True, exist_ok=True)
+    if resume:
         if state["config"] != asdict(settings) or state["reference"] != reference:
             raise ValueError("Resume requires identical settings and reference files")
         if (out / "COMPLETE").exists():
@@ -353,18 +388,18 @@ def simulate(
     stage.mkdir(exist_ok=True)
     time, filters = schedule(settings.seasons)
     limit = max_disk_gb * 1e9
-    catalog = Catalog(cache, remote)
     initial_commit = catalog.sync(force=True)
     state.setdefault("catalog_commit", initial_commit)
-    library = Library(
-        cache,
-        rows,
-        catalog,
-        settings.donor_seed,
-        workers,
-        settings.templates_per_bin,
-        limit=int(min(limit * 0.2, 2e9)),
-    )
+    if not local:
+        library = Library(
+            cache,
+            rows,
+            catalog,
+            settings.donor_seed,
+            workers,
+            settings.templates_per_bin,
+            limit=int(min(limit * 0.2, 2e9)),
+        )
     plan = state["schedule"]
 
     started = wall.monotonic()
@@ -466,11 +501,12 @@ def simulate(
         library.close()
     selection_time = wall.monotonic() - started
     budget(out, cache, limit, state["retained"] * len(time) * 110)
-    export(out, state, time, filters, settings.format)
+    reuse = export(out, state, time, filters, settings.format)
     report = summary(state)
     session_passes = state["qualified"] - initial_passes
     elapsed = wall.monotonic() - started
     report.update(
+        donor_reuse=reuse,
         session=dict(
             active_hosts=state["processed"] - initial_hosts,
             qualified=session_passes,

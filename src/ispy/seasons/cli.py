@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+from .audit import audit
 from .catalog import REMOTE, Catalog
 from .generator import Settings, estimate, simulate
 from .reference import prepare
@@ -15,7 +16,7 @@ def main(args=None):
     parser = argparse.ArgumentParser(prog="roman-flares")
     cmds = parser.add_subparsers(dest="command", required=True)
     setup = cmds.add_parser(
-        "setup", help="Download Lin tables and build photometry grids"
+        "setup", help="Prepare Lin tables, photometry and optional Seli profiles"
     )
     setup.add_argument("--flare-temp", type=float, default=9000)
     sync = cmds.add_parser(
@@ -30,7 +31,7 @@ def main(args=None):
     )
     warm = cmds.add_parser(
         "warmup",
-        help="Prepare the reusable donor pool without drawing any simulated stars",
+        help="Inspect offline Seli coverage or fill the optional TESS pixel pool",
     )
     warm.add_argument(
         "--status-only",
@@ -38,33 +39,54 @@ def main(args=None):
         help="Report local pool coverage without network calls",
     )
     warm.add_argument("--limit", type=int, help="Maximum number of new donor attempts")
-    for cmd in [setup, sync, run, revet, warm]:
+    review = cmds.add_parser(
+        "audit", help="Optional TESS pixel and SkyBoT audit of matched Seli donors"
+    )
+    review.add_argument("--count", type=int, default=300)
+    review.add_argument(
+        "--strategy", choices=["random", "stratified", "risk"], default="random"
+    )
+    review.add_argument("--output", type=Path, required=True, help="New CSV path")
+    for cmd in [setup, run, warm]:
+        cmd.add_argument(
+            "--source",
+            choices=["seli", "tess"],
+            default="seli",
+            help="Offline Lin-Seli shapes (default) or individual TESS pixel downloads",
+        )
+    for cmd in [setup, sync, run, revet, warm, review]:
         cmd.add_argument(
             "--cache",
             type=Path,
             default=Path(os.environ.get("ISPY_CACHE", ".ispy-cache")),
         )
-    for cmd in [sync, run, revet, warm]:
+    for cmd in [sync, run, revet, warm, review]:
         cmd.add_argument(
             "--catalog-remote", default=os.getenv("ISPY_CATALOG_REMOTE", REMOTE)
         )
-    for cmd in (run, warm):
+    for cmd in (run, warm, review):
         cmd.add_argument(
             "--no-sync",
             action="store_true",
             help="Use local index only, no Git network operations",
         )
-        cmd.add_argument(
-            "--pool-seed",
-            type=int,
-            help="Fix the donor pool independently of the simulation seed (defaults to --seed)",
-        )
         cmd.add_argument("--seed", type=int, default=42)
         cmd.add_argument("--log-min", type=float, default=32.0)
         cmd.add_argument("--log-max", type=float, default=36.0)
-        cmd.add_argument("--templates-per-bin", type=int, default=16)
         cmd.add_argument("--max-disk-gb", type=float, default=50.0)
         cmd.add_argument("--workers", type=int, default=2)
+    for cmd in (run, warm):
+        cmd.add_argument(
+            "--pool-seed",
+            type=int,
+            help="TESS only. Fix the donor pool across simulation seeds",
+        )
+        cmd.add_argument(
+            "--templates-per-bin",
+            type=int,
+            default=16,
+            help="TESS only. Default 16 per 0.1 dex",
+        )
     size = run.add_mutually_exclusive_group(required=True)
     size.add_argument("--n-flares", type=int)
     size.add_argument("--season-fraction", type=float)
@@ -79,12 +101,27 @@ def main(args=None):
     run.add_argument("--dry-run", action="store_true")
     opt = parser.parse_args(args)
     if opt.command == "setup":
-        result = prepare(opt.cache / "reference", opt.flare_temp)
+        result = prepare(opt.cache / "reference", opt.flare_temp, source=opt.source)
+    elif opt.command == "audit":
+        s = Settings(
+            n_flares=1, seed=opt.seed, log_min=opt.log_min, log_max=opt.log_max
+        )
+        result = audit(
+            s,
+            opt.cache,
+            opt.output,
+            count=opt.count,
+            strategy=opt.strategy,
+            remote=None if opt.no_sync else opt.catalog_remote,
+            workers=opt.workers,
+            max_disk_gb=opt.max_disk_gb,
+        )
     elif opt.command == "warmup":
         s = Settings(
             n_flares=1,
             seed=opt.seed,
             pool_seed=opt.pool_seed,
+            source=opt.source,
             log_min=opt.log_min,
             log_max=opt.log_max,
             templates_per_bin=opt.templates_per_bin,

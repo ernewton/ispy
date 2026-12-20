@@ -194,3 +194,4 @@ cython_debug/
 # Season generator artifacts
 .ispy-cache/
 runs/
+audits/
