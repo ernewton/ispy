@@ -10,11 +10,13 @@ from collections import Counter
 from itertools import zip_longest
 
 import numpy as np
+from scipy.constants import parsec
 from scipy.ndimage import gaussian_filter1d
 
-from .model import KINDS, EXPOSURE, STEP
+from .model import EXPOSURE, KINDS, STEP
 from .output import save_json
-from .reference import checksum, download
+from .reference import LIN_DIGESTS, SEQUENCE, checksum, download
+from .reference import rows as read_rows
 
 RELEASE = "https://zenodo.org/records/14179313"
 FILES = {
@@ -23,6 +25,8 @@ FILES = {
     "TESS_original_flare_shapes_flux.dat": "f3a054d75ea0e7d85728251477ce05cbc9d8e75442a017145d2d14cf1eb4da7e",
 }
 SCHEMA = 1
+TEMPERATURE_WINDOW = 200  # K on either side of each ispy grid point
+LUMINOSITY_FACTOR = 2.0
 
 
 def _unique(left, right):
@@ -236,6 +240,7 @@ class ProfileLibrary:
             self.targets[k] = target
             self.limits[k] = self._bins(target[:, 4])
         audited = catalog.decisions()
+        self.vetoed = {key for key, (_, label) in audited.items() if label != "clean"}
         for k, row, i in profile_rows(rows, bank, settings.log_min, settings.log_max):
             key = f"lin24-{int(row[0])}"
             version, label = audited.get(key, (None, None))
@@ -269,6 +274,82 @@ class ProfileLibrary:
                 json.dumps(self.versions, sort_keys=True).encode()
             ).hexdigest(),
         )
+
+    def condition(self, path, spectra):
+        """Index joint Lin energy-duration draws by the synthetic host grid.
+
+        Table 10 is already cached by setup. Keep the original Table 9 rows
+        (including targets without a Seli counterpart) and index them only once.
+        """
+        if not path.is_file() or checksum(path) != LIN_DIGESTS["lin10.txt"]:
+            raise ValueError(
+                "Missing or changed lin10.txt. Restore the pinned Lin table or rerun setup in a fresh cache."
+            )
+        # Lin Eq. 15, TESS Vega magnitude and distance in cm.
+        columns = [(1, 10), (50, 55), (57, 63), (73, 82)]
+        self.hosts = {
+            int(tic): (
+                temp,
+                4 * np.pi * (pc * parsec * 100) ** 2 * 4.03e-6 * 10 ** (-0.4 * mag),
+            )
+            for tic, mag, temp, pc in read_rows(path, columns)
+            if pc > 0 and np.isfinite(mag + temp + pc)
+        }
+        self.pools = {}
+        digest = hashlib.sha256()
+        for k in KINDS:
+            targets = self.targets[k]
+            valid = np.ones(len(targets), dtype=bool)
+            if self.vetoed:
+                valid = np.array(
+                    [f"lin24-{int(n)}" not in self.vetoed for n in targets[:, 0]],
+                    dtype=bool,
+                )
+            temp, lum = (
+                np.array(
+                    [
+                        self.hosts.get(int(tic), (np.nan, np.nan))
+                        for tic in targets[:, 1]
+                    ]
+                )
+                .reshape(-1, 2)
+                .T
+            )
+            for kind, t, _ in SEQUENCE:
+                if kind != k:
+                    continue
+                target_lum = spectra[str(t)][0, 3]
+                idx = np.flatnonzero(
+                    valid
+                    & (np.abs(temp - t) <= TEMPERATURE_WINDOW)
+                    & (lum >= target_lum / LUMINOSITY_FACTOR)
+                    & (lum <= target_lum * LUMINOSITY_FACTOR)
+                )
+                self.pools[t] = idx
+                digest.update(targets[idx, 0].astype("<i8").tobytes())
+        # A class-wide long target may no longer be reachable in any pool.
+        if self.can_span_four:
+            self.can_span_four = any(
+                self._conditional_long_match(k, t)
+                for k, t, _ in SEQUENCE
+                if len(self.donors[k])
+            )
+        return {
+            "temperature_window_K": TEMPERATURE_WINDOW,
+            "luminosity_factor": LUMINOSITY_FACTOR,
+            "pool_sizes": {str(t): len(pool) for t, pool in self.pools.items()},
+            "sha256": digest.hexdigest(),
+        }
+
+    def _conditional_long_match(self, k, t):
+        pool = self.pools[t]
+        rows = self.targets[k]
+        seconds = (rows[pool, 7] - rows[pool, 5]) * 86400
+        long = seconds + 120 + EXPOSURE >= 3 * STEP * 86400
+        for idx, duration in zip(pool[long], seconds[long]):
+            if len(self._matches(k, rows[idx, 4], duration, np.log10(2.0))):
+                return True
+        return False
 
     def _has_long_match(self, k, settings):
         """Check whether any target can span four visits and has a donor in range."""
@@ -304,17 +385,20 @@ class ProfileLibrary:
         target = self.targets[k][rng.integers(a, b)]
         return float((target[7] - target[5]) * 86400)
 
+    def _matches(self, k, e, duration, width):
+        a, b = self.energy[k].searchsorted([e - width, e + width + 1e-10])
+        return a + np.flatnonzero(
+            np.abs(self.span[k][a:b] - np.log10(duration)) <= width + 1e-10
+        )
+
     def choose(self, k, e, duration, rng):
         # Uniform sampling over the matching rectangle in log E and log duration.
         # No donor cap. Only widen if both coordinates are within a factor of two.
         for width in (0.1, np.log10(2.0)):
-            a, b = self.energy[k].searchsorted([e - width, e + width + 1e-10])
-            matches = np.flatnonzero(
-                np.abs(self.span[k][a:b] - np.log10(duration)) <= width + 1e-10
-            )
+            matches = self._matches(k, e, duration, width)
             if not len(matches):
                 continue
-            j = a + matches[rng.integers(len(matches))]
+            j = matches[rng.integers(len(matches))]
             row = self.donors[k][j]
             i = self.index[int(row[0])]
             low, high = self.bank["offsets"][i : i + 2]

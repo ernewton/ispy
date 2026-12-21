@@ -11,13 +11,13 @@ import pytest
 
 pq = pytest.importorskip("pyarrow.parquet")
 
-from ispy.seasons import Settings, audit, estimate, simulate, warmup
-from ispy.seasons import seli
-from ispy.seasons.catalog import Catalog, FIELDS
+from ispy.seasons import Settings, audit, estimate, seli, simulate, warmup
+from ispy.seasons.catalog import FIELDS, Catalog
 from ispy.seasons.cli import main
-from ispy.seasons.model import KINDS, integrate
+from ispy.seasons.generator import Population, history
+from ispy.seasons.model import KINDS, integrate, schedule
 from ispy.seasons.output import BUFFER_BYTES, budget, export_reserve
-from ispy.seasons.reference import SEQUENCE, checksum
+from ispy.seasons.reference import LIN_DIGESTS, SEQUENCE, checksum
 from ispy.seasons.vetting import SkybotError
 
 
@@ -37,6 +37,11 @@ def record(key, label="clean", version="1"):
             [key, "42", "1", "1454.1", label, "", "0", version, "2026-01-01", "test"],
         )
     )
+
+
+def host_line(tic, temperature, mag=14.205, distance=10):
+    # Fixed-width Table 10. These defaults give L_TESS near 10^29 erg/s.
+    return f"{tic:10}{'':39}{mag:6.3f} {temperature:>7}{'':9}{distance:10.5f}\n"
 
 
 @pytest.fixture
@@ -66,6 +71,13 @@ def release(tmp_path, monkeypatch):
         seli, "FILES", {p.name: checksum(p) for p in [table, times, fluxes]}
     )
     np.savez(ref / "templates.npz", **rows)
+    hosts = ref / "lin10.txt"
+    with hosts.open("w") as f:
+        for k in KINDS:
+            temps = [t for kind, t, _ in SEQUENCE if kind == k]
+            for j, row in enumerate(rows[k]):
+                f.write(host_line(int(row[1]), temps[j % len(temps)]))
+    monkeypatch.setitem(LIN_DIGESTS, "lin10.txt", checksum(hosts))
     np.savez(
         ref / "spectra.npz",
         **{
@@ -152,6 +164,8 @@ def test_offline_run_and_snapshot_guard(release, tmp_path):
         == 0
     )
     assert report["qualified"] == 5
+    assert report["config"]["sampling"] == "conditional"
+    assert all(report["reference"]["conditioning"]["pool_sizes"].values())
     assert (
         report["intrinsic"]
         == 5 + report["overflow"] + report["undetectable"] + report["unsupported"]
@@ -168,6 +182,17 @@ def test_offline_run_and_snapshot_guard(release, tmp_path):
     assert all(
         e["duration_s"] == pytest.approx(e["target_duration_s"] + 120) for e in events
     )
+    stars = {
+        s["name"]: s for s in pq.read_table(out / "truth/stars.parquet").to_pylist()
+    }
+    for e in events:
+        star = stars[e["name"]]
+        assert abs(e["target_temperature"] - star["temperature"]) <= 200
+        assert e["target_L_TESS"] == pytest.approx(star["L_TESS"], rel=0.01)
+        target_id = int(e["target_flare_id"].split("-")[-1])
+        row = rows[star["kind"]][target_id % 100 - 1]
+        assert e["target_tic"] == row[1] and e["log_energy"] == row[4]
+        assert e["target_duration_s"] == pytest.approx(86400 * (row[7] - row[5]))
     reuse = pq.read_table(out / "truth/donor_reuse.parquet").to_pylist()
     assert sum(e["retained_events"] for e in reuse) == len(events)
     assert sum(e["qualified_events"] for e in reuse) == 5
@@ -175,12 +200,108 @@ def test_offline_run_and_snapshot_guard(release, tmp_path):
         e["qualified_events"] for e in reuse
     )
     assert report["donor_reuse"]["retained"]["unique"] == len(reuse)
+    assert report["donor_reuse"]["qualified_targets"]["events"] == 5
+    assert (
+        sum(sum(x.values()) for x in report["by_temperature"].values())
+        == report["intrinsic"]
+    )
     assert simulate(s, out, cache, resume=True) == report
     with pytest.raises(ValueError, match="Cannot mix"):
         simulate(Settings(n_flares=5, source="tess"), out, cache, resume=True)
     Catalog(cache, None).add(record("lin24-1", "neighbor_contamination"))
     with pytest.raises(ValueError, match="identical settings"):
         simulate(s, out, cache, resume=True)
+
+
+def test_conditional_draws_keep_joint_rows(release, monkeypatch):
+    cache, rows, bank = release
+    db = Catalog(cache, None)
+    db.add(record("lin24-6", "ambiguous"))
+    ref = cache / "reference"
+    table = ref / "lin10.txt"
+    table.write_text(
+        host_line(43, 3200)  # inclusive 200 K boundary
+        + host_line(44, 3201)
+        + host_line(45, 3000, mag=12)  # too luminous
+        + host_line(46, 3000, mag=16)  # too faint
+        + host_line(47, "")  # unmeasured temperature
+        + host_line(48, 3000)  # veto
+        + host_line(63, 3000)  # Lin event with no corresponding Seli profile
+        + host_line(143, 3000)  # wrong class
+    )
+    monkeypatch.setitem(LIN_DIGESTS, "lin10.txt", checksum(table))
+    rows["M"][-1, 4] = 35.49
+    settings = Settings(n_flares=1)
+    pop = Population(settings, rows, dict(np.load(ref / "spectra.npz")))
+    lib = seli.ProfileLibrary(rows, bank, settings, db)
+    info = lib.condition(table, pop.spectra)
+    assert info["pool_sizes"]["3000"] == 2
+    assert lib.pools[3000].tolist() == [0, 20]
+    assert info["pool_sizes"]["3800"] == 0
+    assert lib.can_span_four
+    rng = np.random.default_rng(7)
+    monkeypatch.setattr(
+        pop,
+        "star",
+        lambda *args: {
+            "kind": "M",
+            "temperature": 3000,
+            "L_TESS": 1e29,
+            "color_factor": 0.5,
+            "sigma": 0.01,
+        },
+    )
+    monkeypatch.setattr(pop, "count", lambda *args: 30)
+    _, events, _, _ = history(pop, lib, rng, 0, 0, *schedule())
+    assert len(events) == 30
+    assert {
+        (e["target_tic"], e["log_energy"], round(e["target_duration_s"]))
+        for e in events
+    } == {(43, 35.45, 5184), (63, 35.49, 6480)}
+    assert all(e["donor_tic"] != 63 for e in events)
+
+
+def test_empty_target_pools_keep_denominator(release, tmp_path, monkeypatch):
+    cache, _, _ = release
+    path = cache / "reference/lin10.txt"
+    path.write_text(host_line(43, 3000, mag=7))
+    with pytest.raises(ValueError, match="lin10.txt"):
+        simulate(Settings(n_flares=1), tmp_path / "changed", cache)
+    monkeypatch.setitem(LIN_DIGESTS, "lin10.txt", checksum(path))
+    with pytest.raises(ValueError, match="span four"):
+        simulate(Settings(n_flares=1), tmp_path / "empty", cache)
+    out = tmp_path / "fraction"
+    result = simulate(Settings(season_fraction=1e-7), out, cache)
+    assert result["unsupported"] == result["intrinsic"] > 0
+    counts = pq.read_table(out / "truth/selection.parquet").to_pylist()
+    assert all(row["log_energy_lower"] is None for row in counts)
+    assert result["donor_reuse"]["qualified_targets"]["unique"] == 0
+
+
+def test_previous_sampling_checkpoint(release, tmp_path):
+    cache, _, _ = release
+    out = tmp_path / "legacy"
+    s = Settings(n_flares=5, sampling="class")
+    (cache / "reference/lin10.txt").unlink()
+    with pytest.raises(RuntimeError, match="host limit"):
+        simulate(s, out, cache, max_hosts=1)
+    checkpoint = out / "checkpoint.json"
+    state = json.loads(checkpoint.read_text())
+    state["config"].pop("sampling")
+    state.pop("by_temperature")
+    checkpoint.write_text(json.dumps(state))
+    with pytest.raises(ValueError, match="Cannot mix sampling"):
+        simulate(replace(s, sampling="conditional"), out, cache, resume=True)
+    assert json.loads(checkpoint.read_text()) == state
+    report = simulate(s, out, cache, resume=True)
+    assert report["config"]["sampling"] == "class"
+    events = pq.read_table(out / "truth/events.parquet").to_pylist()
+    assert all(e["target_flare_id"] is None for e in events)
+    assert any(e["log_energy"] != 35.45 for e in events)
+    with pytest.raises(ValueError, match="sampling"):
+        Settings(n_flares=1, sampling="other")
+    with pytest.raises(ValueError, match="requires"):
+        Settings(n_flares=1, source="tess", sampling="conditional")
 
 
 def test_six_season_fraction_cli(release, tmp_path):
@@ -211,6 +332,9 @@ def test_six_season_fraction_cli(release, tmp_path):
 
 def test_disk_preview_and_fraction_cli(tmp_path, capsys):
     fraction = Settings(season_fraction=0.01)
+    assert estimate(fraction)["reference_curves"] == 4000
+    assert estimate(fraction)["planning_budget_gb"] < 10
+    fraction = replace(fraction, sampling="class")
     plan = estimate(fraction)
     assert 15_000 < plan["reference_curves"] < 17_000
     assert plan["reference_only"] and plan["planning_budget_gb"] > 10
@@ -227,6 +351,8 @@ def test_disk_preview_and_fraction_cli(tmp_path, capsys):
         [
             "simulate",
             "--dry-run",
+            "--sampling",
+            "class",
             "--season-fraction",
             "0.01",
             "--max-disk-gb",

@@ -14,12 +14,12 @@ export ISPY_CACHE="$HOME/ispy-data/cache"
 roman-flares simulate --n-flares 5 --format both --dry-run
 ```
 
-If you already have an editable install, update the checkout and restart Python. Keep your existing cache. Run setup again to add the Seli files, then choose a **new** output directory. To finish a legacy checkpoint use `--source tess` and the original settings.
+If you already have an editable install, update the checkout and restart Python. A complete Seli cache already includes `reference/lin10.txt` and requires no new downloads. Run setup if the reference files are missing. Choose a **new** output directory for conditional sampling. For checkpoints made before conditional sampling was added, pass `--sampling class` with the original settings. Older TESS pixel runs also require `--source tess`.
 
 ```bash
 roman-flares setup
 roman-flares simulate --n-flares 5 --seasons 1 --seed 42 --format both \
-    --max-disk-gb 10 --output "$HOME/ispy-data/seli-pilot-42"
+    --max-disk-gb 10 --output "$HOME/ispy-data/seli-conditional-pilot-42"
 ```
 
 Setup downloads the published Lin tables, Seli Table 3 and original scaled time and flux files, the SVO F146 response, CALSPEC Vega, an extinction law and Castelli–Kurucz atmospheres. It verifies the pinned Lin and Seli inputs, builds lookup tables and records source URLs and SHA-256 digests. Allow **about 185 MB** for the reference directory, plus any previous pixel cache. An import warning about a missing default Vega spectrum can occur without a full CDBS installation. The season code loads its own Vega file. Use a separate cache to try a different `--flare-temp` in kelvin.
@@ -56,12 +56,13 @@ python -c 'import sys, ispy; from ispy.seasons import Settings; print(sys.execut
 In later sessions select your persistent kernel in the notebook. If you registered **ISPY Persistent** manually, keep using it. Check the printed Python path against the environment where you installed ispy. Kernel selection in the notebook is independent of terminal activation. For terminal work with a Nexus-managed environment, run `source kernel-activate ispy-rrn` in each new terminal. If the kernel is missing, refresh JupyterLab and check `kernel-list` before recreating anything.
 
 1. Open [ispy Flare Seasons](tutorials/ispy%20Flare%20Seasons.ipynb), select the kernel and restart it after any code update. The first code cell should show the same Python and ispy paths as the terminal check. The default source should be `seli`.
-2. Set `RUN = True`, keep `N_FLARES = 5` and run all cells. The first run prepares missing reference files. Look for five qualified events, zero session donor fetches, and a `COMPLETE` marker in `runs/seli-pilot-42`. The default cache is `.ispy-cache` in the checkout. Use the same path for terminal commands.
-3. For a larger run, set `N_FLARES = 1000` and run all cells again. With the example settings this creates `runs/seli-1000-42` and reuses the cache. Both runs start with the same seed, so the pilot overlaps the larger sample. Keep the pilot separate. The notebook reports repeated donor IDs and their counts. For a different model or format choose a fresh `OUT` path.
+2. Set `RUN = True`, keep `N_FLARES = 5` and run all cells. The first run prepares missing reference files. Look for five qualified events, zero session donor fetches, and a `COMPLETE` marker in `runs/seli-conditional-pilot-42`. The default cache is `.ispy-cache` in the checkout. Use the same path for terminal commands.
+3. For a larger run, set `N_FLARES = 1000` and run all cells again. This creates `runs/seli-conditional-1000-42` and reuses the cache. Both runs start with the same seed, so the pilot overlaps the larger sample. Keep the pilot separate.
+4. To compare the new model to the original 1% benchmark, set `FRACTION = 0.01`, `SEED = 42`, `SEASONS = 1` and `SAMPLING = "conditional"`. A fraction overrides `N_FLARES` and selects Parquet. Preview with `RUN = False` before generating. The new run uses `runs/seli-conditional-fraction-0.01-42`. The notebook displays the earlier class-wide results for comparison.
 
 ## Speed and diversity
 
-A five-flare test using seed 42, both formats and no local vetoes produced 3.3 MB of output. It sampled 1,417 intrinsic flares, rejected 1,278 for cadence coverage and 134 for insufficient measured brightening, and used five distinct qualifying donors. This is a reproducibility check for one pilot. Measure throughput and reuse on your target machine before scaling up.
+A five-flare conditional pilot using seed 42 and no local vetoes sampled 11,029 intrinsic flares. Of these, 9,948 missed cadence coverage, 1,075 fell below the threshold, one lacked a supported shape and five qualified using five distinct profiles. Measure throughput and reuse on your target machine before scaling up.
 
 ```bash
 roman-flares simulate --seed 43 --n-flares 100 --format parquet \
@@ -83,11 +84,22 @@ roman-flares simulate --season-fraction 0.00001 --seasons 6 --format parquet \
 
 Run several independent fractions first. Check the `by_class` split in `summary.json`, including how much of the sample comes from magnitudes above 21. The projected number per season is the number passing the screen, including overflow, divided by the number of sampled stars and seasons, times the total star count. Small fixed runs have stopping bias. **Fractional runs process stars in class and magnitude order.** Their first several thousand alerts can all be on M dwarfs. Finish a fraction before estimating a yield or using its light curves as a representative sample.
 
-With the default Lin–Seli model, a fraction of 0.01 includes about 5 million stars, of which about 3.33 million have flares. Two single-season counts-only checks without local vetoes yielded 16,148 qualifying flares on 16,026 hosts (seed 42) and 16,085 on 15,947 hosts (seed 43). These are simulation results conditional on the assumptions below. For an exact target use `--n-flares`. For roughly 1,000 qualifying flares in a fractional study try `--season-fraction 0.00062`.
+### Comparing the samplers
+
+The same single-season 1% sample with seed 42, crowded noise, a 9,000 K flare spectrum and no local vetoes contains 5,012,016 stars and 6,308,921 intrinsic flares in both runs. These are simulated passes through the four-visit screen. Neither run measures pipeline recovery.
+
+| Sampling | M passes | K passes | G passes | Total passes | Retained hosts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Conditional (default) | 2,966 | 812 | 118 | 3,896 | 3,868 |
+| Class-wide (`--sampling class`) | 13,589 | 2,288 | 271 | 16,148 | 16,026 |
+
+The conditional run used 1,352 distinct passing profiles and 993 distinct Lin target rows. The most frequent shape appeared 45 times and the most frequent Lin target appeared 219 times. Check `donor_reuse.qualified_targets` for the latter statistic and `by_temperature` for draw outcomes at each grid temperature. An independent seed 43 gave 3,974 conditional passes on 3,940 hosts. These checks measure Monte Carlo variation under the same model assumptions.
+
+For roughly 1,000 qualifying events use `--season-fraction 0.0025` or specify `--n-flares 1000` for an exact target. A counts-only test of the fixed target with seed 42 used 611 distinct Seli profiles (at most 13 uses each) and 434 Lin target rows (at most 47 uses each) on 991 simulated hosts.
 
 ### Disk use
 
-Use `RUN = False` or the CLI to estimate disk use before starting. The preview assumes one saved host per qualifying flare. For fractional samples it uses a planning scale of 1.62 million passes per full season, calibrated on three randomly mixed default trials with 30,000 passes among 6,181,518 active hosts. It scales linearly with fraction, seasons and activity. Changes to noise, templates, energy range or activity can change the actual yield. These estimates never set the number drawn or the alert threshold.
+Use `RUN = False` or the CLI to estimate disk use before starting. The preview assumes one saved host per qualifying flare. The 1% benchmarks give rounded storage planning scales of 400,000 conditional or 1.62 million class-wide passes per full season. These scale linearly with fraction, seasons and activity. Changes to noise, templates, energy range or activity can change the actual yield. These estimates never set the number drawn or the alert threshold.
 
 ```bash
 roman-flares simulate --season-fraction 0.01 --seasons 1 --format parquet --max-disk-gb 10 --dry-run
@@ -103,7 +115,7 @@ Approximate final photometry allowances in decimal MB for **100 retained hosts**
 
 Allow about 7.5 MB per 100 one-season hosts for staging including event metadata, plus truth tables and the shared cache. The default source needs no growing pixel cache. For optional audits and legacy pixel runs, the pixel cache evicts older downloads after each batch above the smaller of 2 GB and 20% of `--max-disk-gb`. Compressed snippets remain for reuse.
 
-The preview's `planning_budget_gb` already includes 20% headroom. It counts the cache plus simultaneous staging and export. The export reserve covers the final photometry, so do not add the photometry allowance again. For 1% of a single season and a fresh 185 MB cache, the planning budgets are about 7.3 GB for Parquet, 12.7 GB for FITS and 18.2 GB for both. Previous downloads in your cache increase these numbers.
+The preview's `planning_budget_gb` already includes 20% headroom. It counts the cache plus simultaneous staging and export. The export reserve covers the final photometry, so do not add the photometry allowance again. For 1% of a single season and a fresh 185 MB cache, the conditional planning budgets are about 2.1 GB for Parquet, 3.4 GB for FITS and 4.8 GB for both. Class-wide budgets are 7.3, 12.7 and 18.2 GB respectively. Previous downloads in your cache increase these numbers.
 
 The disk check includes the current run and cache. It checks free space, leaves 20% headroom within the requested budget (default 50 GB), and reserves space for export at checkpoints. Downloads and writes between checks may temporarily go over budget. This is a periodic estimate. Setup, other run directories and unrelated files on the volume need separate space. Inspect `output_bytes` and `cache_bytes` in the summary or use `du -sh` for actual usage. Use `--workers` for concurrent pixel checks (default 2) and `--checkpoint` for simulation checkpoint intervals. Use `--max-hosts` to bound the number of hosts with events processed before pausing.
 
@@ -117,6 +129,8 @@ from dataclasses import replace
 from ispy.seasons import Settings, estimate, simulate
 
 saved = json.loads((OUT / "checkpoint.json").read_text())
+saved["config"].setdefault("sampling", "class")
+saved["config"].setdefault("source", "tess")
 settings = Settings(**saved["config"])
 print(settings, saved["processed"], saved["retained"])
 # Optional if the original request was "both" and export has not started
@@ -144,9 +158,19 @@ The default rms goes from 1.28% at 21 to about 42% at 25. This extrapolation is 
 
 [Lin et al. Sections 5–6 and Fig. 18](https://arxiv.org/pdf/2409.02540#page=34) motivate a provisional rate model. The annual normalizations before cuts are 12, 3.2 and 1 events per star for M, K and G respectively, estimated from the low-energy plateaus. Their interpretation as per-surveyed-star rates is an assumption. The published flare and host tables alone cannot reconstruct the exposure of every non-flaring target. The TESS sample may also differ markedly from the bulge in age and activity.
 
-For each type the rate in an energy bin is the normalization times the fraction of its usable calibrated TESS energies in that bin, times `--activity`. This empirical distribution retains catalogue incompleteness. No completeness correction is applied. We use the differential slopes 1.93, 1.79 and 1.76 only **within** each 0.1 dex bin. The default `--log-min 32 --log-max 36` uses log10 energy in erg, with the upper endpoint excluded. Poisson counts assume independent flares and no star-to-star activity scatter within each class. These choices make this a pilot population with uncertain absolute yields.
+For both models, multiply each class normalization by the fraction of all usable Lin events of that class in the selected energy range, then by `--activity`. The default `--log-min 32 --log-max 36` uses log10 TESS energy in erg, with the upper endpoint excluded. Scale by the observing time in years to obtain the Poisson mean. All temperatures within a class have the same mean. Lin's flaring-host table does not include the full exposure of stars with zero detections. The empirical model retains TESS selection effects and assumes independent flares without activity scatter.
 
 The parser joins [Table 9](https://content.cld.iop.org/journals/1538-3881/168/6/234/revision1/ajad7956t9_mrt.txt) to [Table 10](https://content.cld.iop.org/journals/1538-3881/168/6/234/revision1/ajad7956t10_mrt.txt) on TIC ID. It applies approximate Gaia color and absolute-magnitude cuts in `reference.lin`, requires finite positive energies and ordered start, peak and end times. The resulting M/K/G donor pools contain 150,879 / 47,754 / 33,903 rows before vetting. These are pipeline counts, which differ from the paper's sample totals. The class boundaries in BP−RP are 0.63, 1.0, 1.95 and 5.3 from G through M.
+
+### Matching energy and duration to a host
+
+The default `sampling="conditional"` for Seli builds small in-memory indices from the existing cache at startup. It joins the Lin rows to Table 10 by TIC. Following [Lin Eq. 15](https://arxiv.org/pdf/2409.02540#page=13), the host's quiescent TESS luminosity in erg/s is `4π d² × 4.03e-6 × 10^(-0.4 Tmag)` with distance in cm. For each grid point we keep host stars of the same class within **200 K** and within a **factor of two** in TESS luminosity. Missing temperatures, invalid photometry and local ambiguous or rejected events are excluded. A row may belong to more than one grid point. These tolerances are modeling choices. Pool sizes, tolerances and a digest of the selected row IDs are recorded in `reference.conditioning`.
+
+Each flare draws a single eligible Lin row uniformly with replacement. Its calibrated TESS energy and observed start-to-end duration stay together. Lin rows without a Seli match remain eligible. This avoids assigning the brightest early-M flares indiscriminately to faint late-M hosts. It can undersample rare energies when the pool is small. At 3,000 K the default pool without local vetoes contains 3,028 events, only 17 at or above 10³⁴ erg and none at or above 10³⁵ erg. Those counts give the empirical support of the model, not physical upper limits.
+
+An empty pool counts as `unsupported` with a null energy and missing duration. The code never silently widens the host criteria. The event rate and conditional pool both use the configured energy interval. For a high-energy subset of a reference population, filter a run at the original bounds. Changing the bounds renormalizes the class rate and each host pool separately and can change the subtype mix.
+
+To reproduce the previous sampling law use `--sampling class` or `Settings(..., sampling="class")`. This draws class-wide empirical 0.1 dex energy bins with the differential slopes 1.93, 1.79 and 1.76 for M, K and G only within each bin. It samples a Lin duration in that class and bin for Seli. TESS pixel runs always use the class-wide model and retain the pixel snippet's duration. A checkpoint cannot switch between sampling models.
 
 ### Default empirical profiles
 
@@ -161,7 +185,7 @@ We use the [Seli et al. flare catalog and shapes](https://zenodo.org/records/141
 | K | 15,256 | 2,870 |
 | G | 5,754 | 1,132 |
 
-3. Draw a target start-to-end duration uniformly from the **full usable Lin sample** in the same class and 0.1 dex energy bin, clipped to the requested range. This includes rows with no Seli match. Lin supplies the population and rates. The Seli match rate never weights those draws.
+3. Draw the target energy and duration from Lin as described above. The Seli match rate never weights those draws.
 4. Select uniformly with replacement among eligible profiles in the same class, within 0.1 dex in **both** Lin energy and duration. If empty, widen both tolerances to a factor of two and flag the wider match. Hold the stellar class fixed. If no match exists, count the event as `unsupported` and inject no flux. There is no per-bin cap.
 5. Stretch the donor time axis about peak to match the target duration, keeping the two 60 s tapers fixed. Normalize the area after stretching. The native-duration counts above ignore time scaling, phase, color visits and S/N. A qualifying profile can come from outside this native-duration subset.
 
@@ -232,7 +256,7 @@ Add `--no-sync` to an audit or legacy simulation for local-only Git behavior. Ne
 | `meta.parquet` | Name, filename and vartype = fl. This reveals the class. |
 | `fits/FL_*.fits` | F146 only. Normalized flux bsf = F/F0 and dia_flux = bsf − 1, with errors in the same units. Negative fluxes are preserved. Unavailable x, y, gain and color fields use −999. |
 | `truth/stars.parquet` | Retained hosts, temperatures in K, radii in solar units, distances in pc, extinction, luminosities in erg/s, noise and conversion factors. |
-| `truth/events.parquet` | Modeled events on retained hosts including subthreshold companions, source, Lin row ID, TIC, one-based Seli row, peak offset in seconds, Seli width in minutes, optional audit revision, energies, target and donor durations before tapers, time scaling factor, duration including tapers, overlap and measured and noiseless run lengths. |
+| `truth/events.parquet` | Modeled events on retained hosts including subthreshold companions. The Lin row supplying energy and duration is identified by `target_flare_id`, `target_tic`, `target_temperature` (K) and `target_L_TESS` (erg/s), null in class mode. The shape has a separate `flare_id`, `donor_tic`, one-based Seli row, peak offset, width and optional audit revision. Includes energies, durations, time scaling, overlap and measured and noiseless run lengths. |
 | `truth/donor_reuse.parquet` | Counts per Lin flare ID for all events on retained hosts and the qualifying subset. |
 | `truth/selection.parquet` | Counts across **all** draws by class, 1 mag bin, 0.1 dex bin, duration in minutes and outcome. |
 | `summary.json`, `manifest.json`, `checkpoint.json` | Counts, resources, configuration, reference digests, software versions and resume state. |

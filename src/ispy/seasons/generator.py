@@ -57,6 +57,7 @@ class Settings:
     templates_per_bin: int = 16
     pool_seed: int = None
     source: str = "seli"
+    sampling: str = None
 
     @property
     def donor_seed(self):
@@ -70,6 +71,14 @@ class Settings:
             raise ValueError("Counts and seed must be integers")
         if self.source not in ("seli", "tess"):
             raise ValueError("Expected source 'seli' or 'tess'")
+        if self.sampling is None:
+            object.__setattr__(
+                self, "sampling", "conditional" if self.source == "seli" else "class"
+            )
+        if self.sampling not in ("conditional", "class"):
+            raise ValueError("Expected sampling 'conditional' or 'class'")
+        if self.sampling == "conditional" and self.source != "seli":
+            raise ValueError("Conditional sampling requires source='seli'.")
         if self.source == "seli" and (
             self.pool_seed is not None or self.templates_per_bin != 16
         ):
@@ -124,7 +133,7 @@ class Population:
         self.probability = self.weights.sum() / COUNTS.sum()
         self.cdf = self.weights.ravel().cumsum() / self.weights.sum()
 
-    def draw(self, rng, i):
+    def count(self, rng, i):
         # Zero-truncated Poisson. Avoid repeatedly evaluating the inverse CDF
         # when rejection sampling needs only a few inexpensive Poisson draws.
         if self.active[i] >= 0.1:
@@ -140,6 +149,11 @@ class Population:
                     poisson.isf(max(1e-150, rng.random()) * self.active[i], self.mu[i])
                 ),
             )
+        return n
+
+    def draw(self, rng, i):
+        """Original class-wide energy law for comparisons and pixel runs."""
+        n = self.count(rng, i)
         edges, cdf = self.bins[i]
         j = np.searchsorted(cdf, rng.random(n), side="right")
         slope = 1 - SLOPES[i]
@@ -189,18 +203,41 @@ class Population:
 
 def history(pop, library, rng, i, j, time, filters):
     star = pop.star(rng, i, j)
-    energies = pop.draw(rng, i)
+    targets = None
+    if pop.settings.sampling == "conditional":
+        n = pop.count(rng, i)
+        pool = library.pools[star["temperature"]]
+        if not len(pool):
+            return star, [], [(None, None, "unsupported")] * n, None
+        # One row supplies both the calibrated energy and the Lin time span.
+        targets = library.targets[star["kind"]][pool[rng.integers(len(pool), size=n)]]
+        energies = targets[:, 4]
+    else:
+        energies = pop.draw(rng, i)
     events, windows, reasons = [], [], []
     pieces = []
-    for e in energies:
+    for index, e in enumerate(energies):
         peak = float(rng.choice(STARTS[: pop.settings.seasons]) + rng.uniform(0, DAYS))
         if pop.settings.source == "seli":
-            duration = library.duration(star["kind"], e, rng)
+            if targets is None:
+                duration = library.duration(star["kind"], e, rng)
+            else:
+                target = targets[index]
+                duration = float((target[7] - target[5]) * 86400)
             item = library.choose(star["kind"], e, duration, rng)
             if item is None:
                 reasons.append((float(e), duration + 120, "unsupported"))
                 continue
             row, (t, y), meta = item
+            if targets is not None:
+                tic = int(target[1])
+                temp, lum = library.hosts[tic]
+                meta.update(
+                    target_flare_id=f"lin24-{int(target[0])}",
+                    target_tic=tic,
+                    target_temperature=temp,
+                    target_L_TESS=lum,
+                )
         else:
             item = library.choose(star["kind"], e, rng)
             if item is None:
@@ -268,6 +305,9 @@ def tally(state, star, reasons, overflow):
         if overflow and result == "qualified":
             result = "overflow"
         state[result] += 1
+        if "by_temperature" in state:
+            counts = state["by_temperature"].setdefault(str(star["temperature"]), {})
+            counts[result] = counts.get(result, 0) + 1
         duration = (
             "missing"
             if seconds is None
@@ -275,7 +315,8 @@ def tally(state, star, reasons, overflow):
                 int(np.searchsorted([36, 60, 120], seconds / 60, side="right"))
             ]
         )
-        key = f"{star['kind']}/{int(star['F146'])}/{math.floor(e * 10) / 10}/{duration}/{result}"
+        energy = "missing" if e is None else math.floor(e * 10) / 10
+        key = f"{star['kind']}/{int(star['F146'])}/{energy}/{duration}/{result}"
         counts = state["selection"]
         counts[key] = counts.get(key, 0) + 1
 
@@ -301,10 +342,9 @@ def summary(state):
     return result
 
 
-# Storage calibration only. Three default, randomly mixed single-season
-# trials had 30,000 passes in 6,181,518 active hosts. The full field has
-# about 333 million active hosts under the default model.
-REFERENCE_PASSES = 1_620_000
+# Storage only. Seed 42 with no local vetoes produced 3,896 conditional
+# and 16,148 class-wide passes in the same 1% single-season population.
+REFERENCE_PASSES = {"conditional": 400_000, "class": 1_620_000}
 
 
 def estimate(s, *, cache=None):
@@ -315,7 +355,7 @@ def estimate(s, *, cache=None):
     and magnitude. The runtime guard uses actual retained counts instead.
     """
     n = s.n_flares or math.ceil(
-        REFERENCE_PASSES * s.season_fraction * s.seasons * s.activity
+        REFERENCE_PASSES[s.sampling] * s.season_fraction * s.seasons * s.activity
     )
     time, filters = schedule(s.seasons)
     visits = len(time)
@@ -332,7 +372,7 @@ def estimate(s, *, cache=None):
     note = "Allows one saved light curve per qualifying flare."
     if s.season_fraction is not None:
         note += (
-            " Fractional planning estimate from the default one-season Lin-Seli "
+            f" Fractional planning estimate from the {s.sampling} one-season Lin-Seli "
             "model, scaled linearly by fraction, seasons and activity. "
             "The actual yield can differ, especially with other model settings."
         )
@@ -387,10 +427,16 @@ def simulate(
         state = json.loads(check.read_text())
         state["config"].setdefault("pool_seed", None)
         state["config"].setdefault("source", "tess")
+        state["config"].setdefault("sampling", "class")
         if state["config"]["source"] != settings.source:
             raise ValueError(
                 "Cannot mix profile sources. Use a new output directory, or resume the previous run with source="
                 + state["config"]["source"]
+            )
+        if state["config"]["sampling"] != settings.sampling:
+            raise ValueError(
+                "Cannot mix sampling models. Choose a new output directory or resume with sampling="
+                + state["config"]["sampling"]
             )
     local = settings.source == "seli"
     catalog = Catalog(cache, None if local else remote)
@@ -398,6 +444,10 @@ def simulate(
         info, bank = load_profiles(ref, reference)
         library = ProfileLibrary(rows, bank, settings, catalog)
         reference = dict(reference, seli=info, donors=library.snapshot)
+        if settings.sampling == "conditional":
+            reference["conditioning"] = library.condition(
+                ref / "lin10.txt", pop.spectra
+            )
         if settings.n_flares and not library.can_span_four:
             raise ValueError(
                 "No available Seli profiles can span four visits for this energy interval."
@@ -450,6 +500,7 @@ def simulate(
             below_threshold=0,
             selection={},
             annual_rates=pop.rates.tolist(),
+            by_temperature={},
         )
     stage = out / "staging"
     stage.mkdir(exist_ok=True)

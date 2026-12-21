@@ -90,6 +90,12 @@ def main(args=None):
     size = run.add_mutually_exclusive_group(required=True)
     size.add_argument("--n-flares", type=int)
     size.add_argument("--season-fraction", type=float)
+    run.add_argument(
+        "--sampling",
+        choices=["conditional", "class"],
+        help="Joint Lin draws by stellar temperature and luminosity (Seli default), "
+        "or the previous class-wide model (required for TESS pixels).",
+    )
     run.add_argument("--format", choices=["parquet", "fits", "both"], default="both")
     run.add_argument("--seasons", type=int, choices=[1, 6], default=1)
     run.add_argument("--output", type=Path, default=Path("runs/sample"))

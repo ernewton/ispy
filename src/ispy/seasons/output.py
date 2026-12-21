@@ -1,8 +1,8 @@
 """RGES-PIT export contracts. Only truth/ contains simulation parameters."""
 
-from collections import Counter
 import json
 import shutil
+from collections import Counter
 
 import numpy as np
 import pyarrow as pa
@@ -66,6 +66,10 @@ EVENTS = pa.schema(
         ("lin_minus_seli_s", pa.float64()),
         ("seli_half_minutes", pa.float64()),
         ("donor_duration_s", pa.float64()),
+        ("target_flare_id", pa.string()),
+        ("target_tic", pa.int64()),
+        ("target_temperature", pa.float64()),
+        ("target_L_TESS", pa.float64()),
         ("target_duration_s", pa.float64()),
         ("time_scale", pa.float64()),
         ("vetting_version", pa.int32()),
@@ -208,7 +212,7 @@ def export(out, state, time, filters, fmt):
             dict(
                 kind=k,
                 mag_lower=float(m),
-                log_energy_lower=float(e),
+                log_energy_lower=None if e == "missing" else float(e),
                 duration_bin=d,
                 result=result,
                 count=count,
@@ -254,4 +258,10 @@ def export(out, state, time, filters, fmt):
             top=[dict(flare_id=k, uses=n) for k, n in counts.most_common(10)],
         )
 
-    return dict(retained=stats(all_uses), qualified=stats(passes))
+    result = {"retained": stats(all_uses), "qualified": stats(passes)}
+    if state["config"].get("sampling") == "conditional":
+        # One Lin target can be rendered with several different Seli shapes.
+        result["qualified_targets"] = stats(
+            Counter(e["target_flare_id"] for e in events if e["qualifies"])
+        )
+    return result
