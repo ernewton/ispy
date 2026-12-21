@@ -2,13 +2,12 @@
 flare_check/
 .DS_Store
 my tools/simsample
-src/ispy/data/tess_flare_database/lc??.npz
-src/ispy/data/tess_flare_database/lc???.npz
-src/ispy/data/tess_flare_database/lc????.npz
 tutorials/*.csv
 tutorials/*.png
 tutorials/ispy Stellar Parameters Tutorial.ipynb
 catalog/
+detection_plots/
+undetected_flares/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
