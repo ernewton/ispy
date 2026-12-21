@@ -26,7 +26,7 @@ Setup downloads the published Lin tables, Seli Table 3 and original scaled time 
 
 Run `roman-flares warmup --status-only` to see the local profile counts. For the default source, setup has already prepared the full library. To include the latest public vetoes, run `roman-flares sync` before starting a new run. It can also publish pending classifications. See [shared classifications](#shared-classifications).
 
-A run writes its checkpoint after initialization, every 2,500 active hosts or ten minutes at host boundaries, and on handled interruptions. For a stopped run repeat the identical command with `--resume`. Increase the resource limits if needed. A changed seed, format, scientific setting or reference set requires a new output directory. Use one writer per cache and output directory. A completed run has a `COMPLETE` marker.
+A run writes its checkpoint after initialization, every 2,500 active hosts or ten minutes at host boundaries, and on handled interruptions. For a stopped run repeat the identical command with `--resume`. A changed seed, scientific setting or reference set requires a new output directory. Before export you can [resume a two-format run with one format](#resuming-after-a-disk-stop). Use one writer per cache and output directory. A completed run has a `COMPLETE` marker.
 
 ## Running the notebook on the Roman Research Nexus
 
@@ -53,7 +53,7 @@ python -m pip install -e '.[seasons]'
 python -c 'import sys, ispy; from ispy.seasons import Settings; print(sys.executable, ispy.__file__, Settings(n_flares=5).source)'
 ```
 
-In later sessions, select **Python (ispy Nexus)** in the notebook. For terminal work, run `source kernel-activate ispy-rrn` in each new terminal. Kernel selection in the notebook is independent of terminal activation. If the kernel is missing, refresh JupyterLab and check `kernel-list` before recreating anything.
+In later sessions select your persistent kernel in the notebook. If you registered **ISPY Persistent** manually, keep using it. Check the printed Python path against the environment where you installed ispy. Kernel selection in the notebook is independent of terminal activation. For terminal work with a Nexus-managed environment, run `source kernel-activate ispy-rrn` in each new terminal. If the kernel is missing, refresh JupyterLab and check `kernel-list` before recreating anything.
 
 1. Open [ispy Flare Seasons](tutorials/ispy%20Flare%20Seasons.ipynb), select the kernel and restart it after any code update. The first code cell should show the same Python and ispy paths as the terminal check. The default source should be `seli`.
 2. Set `RUN = True`, keep `N_FLARES = 5` and run all cells. The first run prepares missing reference files. Look for five qualified events, zero session donor fetches, and a `COMPLETE` marker in `runs/seli-pilot-42`. The default cache is `.ispy-cache` in the checkout. Use the same path for terminal commands.
@@ -81,9 +81,17 @@ roman-flares simulate --season-fraction 0.00001 --seasons 6 --format parquet \
     --seed 43 --output "$HOME/ispy-data/six" --max-disk-gb 10
 ```
 
-Run several independent fractions first. Check the `by_class` split in `summary.json`, including how much of the sample comes from magnitudes above 21. The projected number per season is the number passing the screen, including overflow, divided by the number of sampled stars and seasons, times the total star count. Small fixed runs have stopping bias. The older 210,000 figure is used **only to size fractional dry runs**. A full field at the default assumed rates would entail about 333 million hosts with events to process in one season. Timing a pilot is strongly recommended.
+Run several independent fractions first. Check the `by_class` split in `summary.json`, including how much of the sample comes from magnitudes above 21. The projected number per season is the number passing the screen, including overflow, divided by the number of sampled stars and seasons, times the total star count. Small fixed runs have stopping bias. **Fractional runs process stars in class and magnitude order.** Their first several thousand alerts can all be on M dwarfs. Finish a fraction before estimating a yield or using its light curves as a representative sample.
+
+With the default Lin–Seli model, a fraction of 0.01 includes about 5 million stars, of which about 3.33 million have flares. Two single-season counts-only checks without local vetoes yielded 16,148 qualifying flares on 16,026 hosts (seed 42) and 16,085 on 15,947 hosts (seed 43). These are simulation results conditional on the assumptions below. For an exact target use `--n-flares`. For roughly 1,000 qualifying flares in a fractional study try `--season-fraction 0.00062`.
 
 ### Disk use
+
+Use `RUN = False` or the CLI to estimate disk use before starting. The preview assumes one saved host per qualifying flare. For fractional samples it uses a planning scale of 1.62 million passes per full season, calibrated on three randomly mixed default trials with 30,000 passes among 6,181,518 active hosts. It scales linearly with fraction, seasons and activity. Changes to noise, templates, energy range or activity can change the actual yield. These estimates never set the number drawn or the alert threshold.
+
+```bash
+roman-flares simulate --season-fraction 0.01 --seasons 1 --format parquet --max-disk-gb 10 --dry-run
+```
 
 Approximate final photometry allowances in decimal MB for **100 retained hosts** are shown below. Compression, FITS padding and metadata affect actual sizes.
 
@@ -93,9 +101,30 @@ Approximate final photometry allowances in decimal MB for **100 retained hosts**
 | FITS | 47 | 282 |
 | Both | 80 | 478 |
 
-Allow another 6.4 MB per 100 one-season hosts for staging, plus truth tables and the shared cache. The default source needs no growing pixel cache. For optional audits and legacy pixel runs, the pixel cache evicts older downloads after each batch above the smaller of 2 GB and 20% of `--max-disk-gb`. Compressed snippets remain for reuse.
+Allow about 7.5 MB per 100 one-season hosts for staging including event metadata, plus truth tables and the shared cache. The default source needs no growing pixel cache. For optional audits and legacy pixel runs, the pixel cache evicts older downloads after each batch above the smaller of 2 GB and 20% of `--max-disk-gb`. Compressed snippets remain for reuse.
+
+The preview's `planning_budget_gb` already includes 20% headroom. It counts the cache plus simultaneous staging and export. The export reserve covers the final photometry, so do not add the photometry allowance again. For 1% of a single season and a fresh 185 MB cache, the planning budgets are about 7.3 GB for Parquet, 12.7 GB for FITS and 18.2 GB for both. Previous downloads in your cache increase these numbers.
 
 The disk check includes the current run and cache. It checks free space, leaves 20% headroom within the requested budget (default 50 GB), and reserves space for export at checkpoints. Downloads and writes between checks may temporarily go over budget. This is a periodic estimate. Setup, other run directories and unrelated files on the volume need separate space. Inspect `output_bytes` and `cache_bytes` in the summary or use `du -sh` for actual usage. Use `--workers` for concurrent pixel checks (default 2) and `--checkpoint` for simulation checkpoint intervals. Use `--max-hosts` to bound the number of hosts with events processed before pausing.
+
+### Resuming after a disk stop
+
+Keep `checkpoint.json`, `staging/` and the original cache. The notebook uses `MAX_DISK_GB = 10` by default, with an 8 GB working limit. The disk check can stop the run while the filesystem still has free space. Check your actual account quota before adjusting the budget. Use the original `OUT` and `CACHE` paths and restart the kernel after updating ispy.
+
+```python
+import json
+from dataclasses import replace
+from ispy.seasons import Settings, estimate, simulate
+
+saved = json.loads((OUT / "checkpoint.json").read_text())
+settings = Settings(**saved["config"])
+print(settings, saved["processed"], saved["retained"])
+# Optional if the original request was "both" and export has not started
+# settings = replace(settings, format="parquet")
+print(estimate(settings, cache=CACHE))
+```
+
+If the planned size fits the available quota and budget, resume with `report = simulate(settings, OUT, CACHE, resume=True, max_disk_gb=10)` or rerun the notebook with the same settings. A checkpoint that has only staging and no exported files can switch from `both` to `parquet` or `fits`. The new output choice persists in the checkpoint. Changing the target count or fraction requires a fresh run.
 
 ## Model and limitations
 

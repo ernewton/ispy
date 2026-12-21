@@ -1,18 +1,22 @@
 """Small offline Lin and Seli releases. No live archive or public Git access."""
 
 import csv
+import filecmp
 import json
+from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 pq = pytest.importorskip("pyarrow.parquet")
 
-from ispy.seasons import Settings, audit, simulate, warmup
+from ispy.seasons import Settings, audit, estimate, simulate, warmup
 from ispy.seasons import seli
 from ispy.seasons.catalog import Catalog, FIELDS
 from ispy.seasons.cli import main
 from ispy.seasons.model import KINDS, integrate
+from ispy.seasons.output import BUFFER_BYTES, budget, export_reserve
 from ispy.seasons.reference import SEQUENCE, checksum
 from ispy.seasons.vetting import SkybotError
 
@@ -203,6 +207,108 @@ def test_six_season_fraction_cli(release, tmp_path):
     assert (
         pq.read_metadata(out / "fl.parquet").num_rows == summary["retained"] * 8385 * 6
     )
+
+
+def test_disk_preview_and_fraction_cli(tmp_path, capsys):
+    fraction = Settings(season_fraction=0.01)
+    plan = estimate(fraction)
+    assert 15_000 < plan["reference_curves"] < 17_000
+    assert plan["reference_only"] and plan["planning_budget_gb"] > 10
+    assert plan["peak_allowance_gb"] == pytest.approx(
+        plan["cache_allowance_gb"]
+        + plan["staging_allowance_gb"]
+        + plan["export_reserve_gb"]
+    )
+    assert plan["planning_budget_gb"] * 0.8 == pytest.approx(plan["peak_allowance_gb"])
+    assert estimate(Settings(n_flares=1000))["reference_curves"] == 1000
+    assert estimate(replace(fraction, format="parquet"))["planning_budget_gb"] < 10
+    (tmp_path / "old-pixels").write_bytes(b"x" * 100_000)
+    main(
+        [
+            "simulate",
+            "--dry-run",
+            "--season-fraction",
+            "0.01",
+            "--max-disk-gb",
+            "10",
+            "--cache",
+            str(tmp_path),
+        ]
+    )
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["over_planning_budget"]
+    assert preview["cache_allowance_gb"] == pytest.approx(
+        plan["cache_allowance_gb"] + 0.0001
+    )
+
+
+def test_format_reserve_and_disk_errors(tmp_path, monkeypatch):
+    # Reproduce the interrupted 1% run without writing gigabytes.
+    monkeypatch.setattr(
+        "shutil.disk_usage", lambda _: SimpleNamespace(free=100_000_000_000)
+    )
+
+    def check(used, extra):
+        return budget(tmp_path, tmp_path, 10e9, extra, tracked=used)
+
+    used = 2_586_258_565
+    with pytest.raises(RuntimeError, match="Disk budget reached.*8.000 GB"):
+        check(used, 5_415_503_050)
+    assert check(used, export_reserve(8385, "parquet", 5763) + BUFFER_BYTES) == used
+    projected = 3_300_000_000
+    assert (
+        check(projected, export_reserve(8385, "parquet", 16000) + BUFFER_BYTES)
+        == projected
+    )
+    for fmt in ("fits", "both"):
+        with pytest.raises(RuntimeError, match="Disk budget"):
+            check(projected, export_reserve(8385, fmt, 16000) + BUFFER_BYTES)
+    monkeypatch.setattr("shutil.disk_usage", lambda _: SimpleNamespace(free=1))
+    with pytest.raises(RuntimeError, match="Insufficient filesystem space") as exc:
+        check(0, BUFFER_BYTES)
+    assert "Disk budget reached" not in str(exc.value)
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "fits"])
+def test_resume_fraction_with_one_format(release, tmp_path, fmt):
+    cache, _, _ = release
+    out = tmp_path / "paused"
+    original = Settings(season_fraction=1e-7, format="both")
+    with pytest.raises(RuntimeError, match="host limit"):
+        simulate(original, out, cache, max_hosts=6)
+    before = json.loads((out / "checkpoint.json").read_text())
+    assert before["retained"] > 0
+    target = replace(original, format=fmt)
+    with pytest.raises(ValueError, match="identical"):
+        simulate(replace(target, seed=32), out, cache, resume=True)
+    assert json.loads((out / "checkpoint.json").read_text()) == before
+    report = simulate(target, out, cache, resume=True)
+    assert report["session"]["active_hosts"] == report["processed"] - 6
+    assert report["config"]["format"] == fmt
+    assert (out / "fits").exists() == (fmt == "fits")
+    assert (out / "fl.parquet").exists() == (fmt == "parquet")
+    fresh = tmp_path / "fresh"
+    full = simulate(target, fresh, cache)
+    for key in ("intrinsic", "qualified", "retained", "donor_reuse", "by_class"):
+        assert report[key] == full[key]
+    for name in ("stars", "events", "selection", "donor_reuse"):
+        path = f"truth/{name}.parquet"
+        assert pq.read_table(out / path).equals(pq.read_table(fresh / path))
+    curves = list(out.glob("fits/*.fits")) if fmt == "fits" else [out / "fl.parquet"]
+    assert curves
+    for path in curves:
+        assert filecmp.cmp(path, fresh / path.relative_to(out), shallow=False)
+
+
+def test_no_format_change_after_export_starts(release, tmp_path):
+    cache, _, _ = release
+    out = tmp_path / "partial-export"
+    s = Settings(n_flares=5)
+    with pytest.raises(RuntimeError, match="host limit"):
+        simulate(s, out, cache, max_hosts=1)
+    (out / "fl.partial").touch()
+    with pytest.raises(ValueError, match="identical"):
+        simulate(replace(s, format="parquet"), out, cache, resume=True)
 
 
 def test_cache_integrity(release):

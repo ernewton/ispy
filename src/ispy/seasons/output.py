@@ -9,6 +9,18 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from astropy.io import fits
 
+# Reserve space for final photometry and truth while staging still exists.
+# Parquet writes three float64 columns plus dictionary-encoded name/filter.
+# FITS writes seven float64 columns at F146 visits. Round up for overhead.
+EXPORT_BYTES_PER_VISIT = {"parquet": 32, "fits": 64, "both": 96}
+WORKING_FRACTION = 0.8
+BUFFER_BYTES = 100_000_000
+
+
+def export_reserve(visits, fmt, hosts):
+    return hosts * visits * EXPORT_BYTES_PER_VISIT[fmt]
+
+
 LIGHT = pa.schema(
     [
         ("name", pa.large_string()),
@@ -89,13 +101,24 @@ def budget(out, cache, limit, extra=0, *, tracked=None):
         if tracked is not None
         else sum(size(p) for p in roots if not any(q in p.parents for q in roots))
     )
-    if (
-        usage + extra > 0.8 * limit
-        or min(shutil.disk_usage(x).free for x in roots) < extra
-    ):
+    working_limit = WORKING_FRACTION * limit
+    free = min(shutil.disk_usage(x).free for x in roots)
+    reasons = []
+    if usage + extra > working_limit:
+        reasons.append(
+            f"Disk budget reached. {usage / 1e9:.3f} GB used by run and cache + "
+            f"{extra / 1e9:.3f} GB reserved exceeds {working_limit / 1e9:.3f} GB "
+            f"({WORKING_FRACTION:.0%} of max_disk_gb={limit / 1e9:g})."
+        )
+    if free < extra:
+        reasons.append(
+            f"Insufficient filesystem space. {free / 1e9:.3f} GB free, "
+            f"{extra / 1e9:.3f} GB reserved."
+        )
+    if reasons:
         raise RuntimeError(
-            f"Disk budget reached ({usage} used, {extra} projected). "
-            "Free space or increase --max-disk-gb, then --resume."
+            " ".join(reasons) + " Check storage quota before increasing --max-disk-gb. "
+            "Keep the checkpoint and staging files to resume a simulation."
         )
     return usage
 
@@ -178,7 +201,8 @@ def export(out, state, time, filters, fmt):
         pa.Table.from_pylist(events, schema=EVENTS), truth / "events.parquet"
     )
     bins = []
-    for key, count in state["selection"].items():
+    # Checkpoint JSON sorts keys. Keep the same bin order on fresh runs.
+    for key, count in sorted(state["selection"].items()):
         k, m, e, d, result = key.split("/")
         bins.append(
             dict(

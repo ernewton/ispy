@@ -147,7 +147,11 @@ def main(args=None):
             **{name: getattr(opt, name) for name in Settings.__dataclass_fields__}
         )
         if opt.dry_run:
-            result = estimate(s)
+            result = estimate(s, cache=opt.cache)
+            result["max_disk_gb"] = opt.max_disk_gb
+            result["over_planning_budget"] = (
+                result["planning_budget_gb"] > opt.max_disk_gb
+            )
         else:
             if not (opt.cache / "reference/reference.json").exists():
                 parser.error("Run roman-flares setup with this --cache first")

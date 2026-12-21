@@ -25,7 +25,15 @@ from .model import (
     select,
     support,
 )
-from .output import budget, export, save_json, size
+from .output import (
+    BUFFER_BYTES,
+    WORKING_FRACTION,
+    budget,
+    export,
+    export_reserve,
+    save_json,
+    size,
+)
 from .reference import DATA, SEQUENCE, checksum
 from .seli import ProfileLibrary, load_profiles
 
@@ -293,17 +301,54 @@ def summary(state):
     return result
 
 
-def estimate(s):
-    n = s.n_flares or math.ceil(210000 * s.season_fraction * s.seasons)
-    visits = len(schedule(s.seasons)[0])
+# Storage calibration only. Three default, randomly mixed single-season
+# trials had 30,000 passes in 6,181,518 active hosts. The full field has
+# about 333 million active hosts under the default model.
+REFERENCE_PASSES = 1_620_000
+
+
+def estimate(s, *, cache=None):
+    """Plan for a fresh run, including simultaneous staging and export.
+
+    Fractional estimates are a planning scale, never a limit on the draw.
+    Do not extrapolate from a partial fraction, which is ordered by class
+    and magnitude. The runtime guard uses actual retained counts instead.
+    """
+    n = s.n_flares or math.ceil(
+        REFERENCE_PASSES * s.season_fraction * s.seasons * s.activity
+    )
+    time, filters = schedule(s.seasons)
+    visits = len(time)
+    # A staged host stores one float64 per F146 visit and a variable
+    # amount of JSON metadata for the star and all its flares.
+    per_stage = 8 * int(np.count_nonzero(filters == "F146")) + 12_000 * s.seasons
+    reference = 185_000_000 if s.source == "seli" else 50_000_000
+    cache_bytes = reference
+    if cache is not None:
+        root = Path(cache).expanduser()
+        cache_bytes = size(root) + max(0, reference - size(root / "reference"))
+    reserve = export_reserve(visits, s.format, n + 1) + BUFFER_BYTES
+    peak = cache_bytes + per_stage * n + reserve
+    note = "Allows one saved light curve per qualifying flare."
+    if s.season_fraction is not None:
+        note += (
+            " Fractional planning estimate from the default one-season Lin-Seli "
+            "model, scaled linearly by fraction, seasons and activity. "
+            "The actual yield can differ, especially with other model settings."
+        )
     return {
         "reference_curves": n,
         "reference_only": s.n_flares is None,
         "storage_allowance_gb": n
         * visits
-        * (30 + (65 if s.format == "both" else 0) if s.format != "fits" else 56)
+        * {"parquet": 30, "fits": 56, "both": 95}[s.format]
         / 1e9,
-        "note": "One curve per pass. Fraction uses the older 210k forecast only for storage. Add cache and staging.",
+        "cache_allowance_gb": cache_bytes / 1e9,
+        "staging_allowance_gb": per_stage * n / 1e9,
+        "export_reserve_gb": reserve / 1e9,
+        "peak_allowance_gb": peak / 1e9,
+        "planning_budget_gb": peak / WORKING_FRACTION / 1e9,
+        "note": note,
     }
 
 
@@ -359,8 +404,30 @@ def simulate(
             )
     out.mkdir(parents=True, exist_ok=True)
     if resume:
+        # Before export, all staged histories are independent of the
+        # requested photometry files. A smaller export can reuse them.
+        if (
+            state["config"]["format"] == "both"
+            and settings.format in ("parquet", "fits")
+            and (out / "staging").is_dir()
+            and not any(
+                (out / name).exists()
+                for name in (
+                    "truth",
+                    "fits",
+                    "fl.partial",
+                    "fl.parquet",
+                    "meta.parquet",
+                    "COMPLETE",
+                )
+            )
+        ):
+            state["config"]["format"] = settings.format
         if state["config"] != asdict(settings) or state["reference"] != reference:
-            raise ValueError("Resume requires identical settings and reference files")
+            raise ValueError(
+                "Resume requires identical settings and reference files. "
+                "Only a staged run with no export can switch from both formats to one."
+            )
         if (out / "COMPLETE").exists():
             return json.loads((out / "summary.json").read_text())
     else:
@@ -416,8 +483,11 @@ def simulate(
         last_message = elapsed
         passed = state["qualified"] - initial_passes
         rate = f"{elapsed / passed:.2f} s/pass" if passed else "no new passes yet"
+        progress = f"{state['processed']:,}"
+        if plan is not None:
+            progress += f" of {plan[-1]:,} (ordered by class and magnitude)"
         print(
-            f"Hosts with events: {state['processed']:,}, qualifying flares: {state['qualified']:,}, "
+            f"Hosts with events: {progress}, qualifying flares: {state['qualified']:,}, "
             f"saved hosts: {state['retained']:,}. Session: {rate}, "
             f"{library.wait_seconds:.1f}s waiting for donors.",
             flush=True,
@@ -469,7 +539,8 @@ def simulate(
                     out,
                     cache,
                     limit,
-                    (state["retained"] + 1) * len(time) * 110 + 100_000_000,
+                    export_reserve(len(time), settings.format, state["retained"] + 1)
+                    + BUFFER_BYTES,
                     tracked=None if tracked is None else tracked + staged_bytes,
                 )
                 if tracked is None:
@@ -500,7 +571,9 @@ def simulate(
         save(force=True)
         library.close()
     selection_time = wall.monotonic() - started
-    budget(out, cache, limit, state["retained"] * len(time) * 110)
+    budget(
+        out, cache, limit, export_reserve(len(time), settings.format, state["retained"])
+    )
     reuse = export(out, state, time, filters, settings.format)
     report = summary(state)
     session_passes = state["qualified"] - initial_passes
