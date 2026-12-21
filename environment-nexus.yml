@@ -1,0 +1,8 @@
+# Run kernel-create from the checkout, then install ispy in editable mode.
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - ipython
+  - ipykernel

@@ -26,4 +26,11 @@ Homepage = "https://github.com/ernewton/ispy"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"ispy.seasons" = ["data/*.csv"]
 ispy = ["data/*.dat", "data/*.txt", "data/sphinx/*.txt", "data/tess_flare_database/*.npz"]
+
+[project.optional-dependencies]
+seasons = ["pyarrow>=14", "requests>=2.28", "lightkurve>=2.5", "astroquery>=0.4.7"]
+
+[project.scripts]
+roman-flares = "ispy.seasons.cli:main"
